@@ -10,17 +10,31 @@ from urllib.parse import urlparse
 from discord.ext import commands, tasks
 from discord import app_commands
 
-logging.basicConfig(level=logging.INFO)
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 API = "https://tempfastmail.com"
 
 intents = discord.Intents.default()
-bot = commands.Bot(command_prefix="!", intents=intents)
 
-# Active temporary inboxes
+bot = commands.Bot(
+    command_prefix="!",
+    intents=intents
+)
+
 active_inboxes = {}
 
+
+# ==========================================
+# API REQUEST
+# ==========================================
 
 async def api_request(method, url):
 
@@ -39,7 +53,45 @@ async def api_request(method, url):
             return await response.json()
 
 
-# Extract OTP
+# ==========================================
+# SAFE DISCORD INTERACTION
+# ==========================================
+
+async def safe_defer(interaction):
+
+    try:
+
+        if not interaction.response.is_done():
+
+            await interaction.response.defer(
+                ephemeral=True,
+                thinking=True
+            )
+
+        return True
+
+    except discord.NotFound:
+
+        logging.warning(
+            "Interaction expired. Retry /create."
+        )
+
+        return False
+
+    except discord.HTTPException as error:
+
+        logging.error(
+            "Interaction response failed: %s",
+            error
+        )
+
+        return False
+
+
+# ==========================================
+# OTP DETECTION
+# ==========================================
+
 def extract_otp(message):
 
     subject = message.get("subject") or ""
@@ -59,13 +111,18 @@ def extract_otp(message):
     return matches[0] if matches else None
 
 
-# Extract verification link
+# ==========================================
+# VERIFICATION LINK DETECTION
+# ==========================================
+
 def extract_verification_link(message):
 
     body = message.get("html") or ""
     text = message.get("text") or ""
 
-    content = html.unescape(body + " " + text)
+    content = html.unescape(
+        body + " " + text
+    )
 
     keywords = (
         "verify",
@@ -85,7 +142,11 @@ def extract_verification_link(message):
 
     for url, label in anchors:
 
-        label = re.sub(r"<[^>]*>", " ", label)
+        label = re.sub(
+            r"<[^>]*>",
+            " ",
+            label
+        )
 
         parsed = urlparse(url)
 
@@ -117,7 +178,10 @@ def extract_verification_link(message):
     return None
 
 
-# Discord OTP and verification buttons
+# ==========================================
+# DISCORD BUTTONS
+# ==========================================
+
 class EmailView(discord.ui.View):
 
     def __init__(
@@ -160,22 +224,39 @@ class EmailView(discord.ui.View):
         interaction: discord.Interaction
     ):
 
-        if interaction.user.id != self.owner_id:
+        try:
+
+            if interaction.user.id != self.owner_id:
+
+                await interaction.response.send_message(
+                    "❌ This OTP does not belong to you.",
+                    ephemeral=True
+                )
+
+                return
 
             await interaction.response.send_message(
-                "❌ This OTP does not belong to you.",
+                f"📋 Your OTP:\n```{self.otp}```",
                 ephemeral=True
             )
 
-            return
+        except discord.NotFound:
 
-        await interaction.response.send_message(
-            f"📋 Your OTP:\n```{self.otp}```",
-            ephemeral=True
-        )
+            logging.warning(
+                "OTP button interaction expired."
+            )
+
+        except discord.HTTPException:
+
+            logging.exception(
+                "OTP button response failed."
+            )
 
 
-# Create temporary email
+# ==========================================
+# CREATE EMAIL COMMAND
+# ==========================================
+
 @bot.tree.command(
     name="create",
     description="Create a temporary email inbox"
@@ -184,9 +265,9 @@ async def create_email(
     interaction: discord.Interaction
 ):
 
-    await interaction.response.defer(
-        ephemeral=True
-    )
+    # Respond to Discord immediately
+    if not await safe_defer(interaction):
+        return
 
     try:
 
@@ -198,7 +279,6 @@ async def create_email(
         email_address = data["email"]
         inbox_uuid = data["uuid"]
 
-        # Save user profile information
         active_inboxes[inbox_uuid] = {
             "email": email_address,
             "channel_id": interaction.channel_id,
@@ -210,19 +290,18 @@ async def create_email(
             )
         }
 
-        # Private email response
+        # Private response
         await interaction.followup.send(
             f"Your temporary email:\n`{email_address}`",
             ephemeral=True
         )
 
-        # Public email notification
+        # Email created embed
         embed = discord.Embed(
             title="📩 New Email Created",
             color=discord.Color.blue()
         )
 
-        # User profile photo
         embed.set_author(
             name=interaction.user.display_name,
             icon_url=interaction.user.display_avatar.url
@@ -251,19 +330,35 @@ async def create_email(
             )
         )
 
+        logging.info(
+            "Inbox created successfully: %s",
+            email_address
+        )
+
     except Exception as error:
 
         logging.exception(
             "Email creation failed"
         )
 
-        await interaction.followup.send(
-            f"Email creation failed: {error}",
-            ephemeral=True
-        )
+        try:
+
+            await interaction.followup.send(
+                f"❌ Email creation failed: {error}",
+                ephemeral=True
+            )
+
+        except discord.HTTPException:
+
+            logging.warning(
+                "Could not deliver error response."
+            )
 
 
-# Automatically check inboxes
+# ==========================================
+# AUTOMATIC INBOX MONITORING
+# ==========================================
+
 @tasks.loop(seconds=10)
 async def check_inboxes():
 
@@ -280,6 +375,11 @@ async def check_inboxes():
             )
 
             if not isinstance(messages, list):
+
+                logging.warning(
+                    "Unexpected inbox API response."
+                )
+
                 continue
 
             for mail in messages:
@@ -292,161 +392,175 @@ async def check_inboxes():
                 if mail_uuid in inbox["seen"]:
                     continue
 
-                message = await api_request(
-                    "GET",
-                    f"{API}/api/email-box/"
-                    f"{inbox_uuid}/email/{mail_uuid}"
-                )
+                try:
 
-                # Detect OTP and verification link
-                otp = extract_otp(message)
+                    message = await api_request(
+                        "GET",
+                        f"{API}/api/email-box/"
+                        f"{inbox_uuid}/email/{mail_uuid}"
+                    )
 
-                verification_link = (
-                    extract_verification_link(message)
-                )
+                    otp = extract_otp(message)
 
-                channel = bot.get_channel(
-                    inbox["channel_id"]
-                )
+                    verification_link = (
+                        extract_verification_link(
+                            message
+                        )
+                    )
 
-                if channel is None:
-
-                    channel = await bot.fetch_channel(
+                    channel = bot.get_channel(
                         inbox["channel_id"]
                     )
 
-                # OTP notification
-                if otp:
+                    if channel is None:
 
-                    embed = discord.Embed(
-                        title="🔐 New OTP Received!",
-                        color=discord.Color.green()
-                    )
-
-                    embed.add_field(
-                        name="📧 Email",
-                        value=f"`{inbox['email']}`",
-                        inline=False
-                    )
-
-                    embed.add_field(
-                        name="🔢 OTP Code",
-                        value=f"```{otp}```",
-                        inline=False
-                    )
-
-                # Verification notification
-                elif verification_link:
-
-                    embed = discord.Embed(
-                        title="🔗 Verification Email Received!",
-                        color=discord.Color.blue()
-                    )
-
-                    embed.add_field(
-                        name="📧 Email",
-                        value=f"`{inbox['email']}`",
-                        inline=False
-                    )
-
-                    embed.add_field(
-                        name="🌐 Website",
-                        value=urlparse(
-                            verification_link
-                        ).hostname or "Unknown",
-                        inline=False
-                    )
-
-                    embed.add_field(
-                        name="📋 Status",
-                        value="Verification required",
-                        inline=False
-                    )
-
-                # Normal email notification
-                else:
-
-                    embed = discord.Embed(
-                        title="📨 New Email Received!",
-                        color=discord.Color.orange()
-                    )
-
-                    embed.add_field(
-                        name="📧 Email",
-                        value=f"`{inbox['email']}`",
-                        inline=False
-                    )
-
-                    embed.add_field(
-                        name="📋 Status",
-                        value=(
-                            "No OTP or verification "
-                            "link detected"
-                        ),
-                        inline=False
-                    )
-
-                # User profile photo
-                embed.set_author(
-                    name=inbox["username"],
-                    icon_url=inbox["avatar_url"]
-                )
-
-                embed.set_thumbnail(
-                    url=inbox["avatar_url"]
-                )
-
-                embed.add_field(
-                    name="From",
-                    value=str(
-                        message.get("from")
-                        or "Unknown"
-                    )[:1024],
-                    inline=False
-                )
-
-                embed.add_field(
-                    name="Subject",
-                    value=str(
-                        message.get("subject")
-                        or "No subject"
-                    )[:1024],
-                    inline=False
-                )
-
-                # Send message with buttons
-                if otp or verification_link:
-
-                    view = EmailView(
-                        owner_id=inbox["user_id"],
-                        otp=otp,
-                        verification_link=verification_link
-                    )
-
-                    await channel.send(
-                        embed=embed,
-                        view=view,
-                        allowed_mentions=(
-                            discord.AllowedMentions.none()
+                        channel = await bot.fetch_channel(
+                            inbox["channel_id"]
                         )
-                    )
 
-                else:
+                    # OTP RECEIVED
+                    if otp:
 
-                    await channel.send(
-                        embed=embed,
-                        allowed_mentions=(
-                            discord.AllowedMentions.none()
+                        embed = discord.Embed(
+                            title="🔐 New OTP Received!",
+                            color=discord.Color.green()
                         )
+
+                        embed.add_field(
+                            name="📧 Email",
+                            value=f"`{inbox['email']}`",
+                            inline=False
+                        )
+
+                        embed.add_field(
+                            name="🔢 OTP Code",
+                            value=f"```{otp}```",
+                            inline=False
+                        )
+
+                    # VERIFICATION LINK RECEIVED
+                    elif verification_link:
+
+                        embed = discord.Embed(
+                            title=(
+                                "🔗 Verification Email "
+                                "Received!"
+                            ),
+                            color=discord.Color.blue()
+                        )
+
+                        embed.add_field(
+                            name="📧 Email",
+                            value=f"`{inbox['email']}`",
+                            inline=False
+                        )
+
+                        embed.add_field(
+                            name="🌐 Website",
+                            value=urlparse(
+                                verification_link
+                            ).hostname or "Unknown",
+                            inline=False
+                        )
+
+                        embed.add_field(
+                            name="📋 Status",
+                            value="Verification required",
+                            inline=False
+                        )
+
+                    # NORMAL EMAIL RECEIVED
+                    else:
+
+                        embed = discord.Embed(
+                            title="📨 New Email Received!",
+                            color=discord.Color.orange()
+                        )
+
+                        embed.add_field(
+                            name="📧 Email",
+                            value=f"`{inbox['email']}`",
+                            inline=False
+                        )
+
+                        embed.add_field(
+                            name="📋 Status",
+                            value=(
+                                "No OTP or verification "
+                                "link detected"
+                            ),
+                            inline=False
+                        )
+
+                    # USER PROFILE PHOTO
+                    embed.set_author(
+                        name=inbox["username"],
+                        icon_url=inbox["avatar_url"]
                     )
 
-                # Prevent duplicate notifications
-                inbox["seen"].add(mail_uuid)
+                    embed.set_thumbnail(
+                        url=inbox["avatar_url"]
+                    )
 
-                logging.info(
-                    "Email notification posted for %s",
-                    inbox["email"]
-                )
+                    embed.add_field(
+                        name="From",
+                        value=str(
+                            message.get("from")
+                            or "Unknown"
+                        )[:1024],
+                        inline=False
+                    )
+
+                    embed.add_field(
+                        name="Subject",
+                        value=str(
+                            message.get("subject")
+                            or "No subject"
+                        )[:1024],
+                        inline=False
+                    )
+
+                    # SEND WITH BUTTONS
+                    if otp or verification_link:
+
+                        view = EmailView(
+                            owner_id=inbox["user_id"],
+                            otp=otp,
+                            verification_link=(
+                                verification_link
+                            )
+                        )
+
+                        await channel.send(
+                            embed=embed,
+                            view=view,
+                            allowed_mentions=(
+                                discord.AllowedMentions.none()
+                            )
+                        )
+
+                    else:
+
+                        await channel.send(
+                            embed=embed,
+                            allowed_mentions=(
+                                discord.AllowedMentions.none()
+                            )
+                        )
+
+                    # Mark seen after successful delivery
+                    inbox["seen"].add(mail_uuid)
+
+                    logging.info(
+                        "Email notification posted for %s",
+                        inbox["email"]
+                    )
+
+                except Exception:
+
+                    logging.exception(
+                        "Individual email processing failed"
+                    )
 
         except Exception:
 
@@ -456,11 +570,19 @@ async def check_inboxes():
             )
 
 
+# ==========================================
+# WAIT UNTIL BOT IS READY
+# ==========================================
+
 @check_inboxes.before_loop
 async def before_check():
 
     await bot.wait_until_ready()
 
+
+# ==========================================
+# BOT READY EVENT
+# ==========================================
 
 @bot.event
 async def on_ready():
@@ -474,26 +596,52 @@ async def on_ready():
 
         check_inboxes.start()
 
+        logging.info(
+            "Inbox monitoring started"
+        )
+
     if not getattr(
         bot,
         "commands_synced",
         False
     ):
 
-        await bot.tree.sync()
+        try:
 
-        bot.commands_synced = True
+            await bot.tree.sync()
 
-        logging.info(
-            "Slash commands synced"
+            bot.commands_synced = True
+
+            logging.info(
+                "Slash commands synced"
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Slash command sync failed"
+            )
+
+    await bot.change_presence(
+        activity=discord.Activity(
+            type=discord.ActivityType.watching,
+            name="Temporary Emails | /create"
         )
+    )
 
+    logging.info(
+        "Bot is ready!"
+    )
+
+
+# ==========================================
+# START BOT
+# ==========================================
 
 if not TOKEN:
 
     raise RuntimeError(
         "DISCORD_TOKEN is missing in Railway Variables"
     )
-
 
 bot.run(TOKEN)
