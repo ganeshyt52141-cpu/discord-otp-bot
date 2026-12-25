@@ -2,6 +2,7 @@
 import os
 import re
 import html
+import asyncio
 import logging
 import aiohttp
 import discord
@@ -22,6 +23,8 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 API = "https://tempfastmail.com"
 
 CHECK_INTERVAL = 10
+MAX_CREATE_ATTEMPTS = 3
+RETRY_DELAY = 5
 
 intents = discord.Intents.default()
 
@@ -31,12 +34,13 @@ bot = commands.Bot(
 )
 
 active_inboxes = {}
+creating_users = set()
 
 NO_MENTIONS = discord.AllowedMentions.none()
 
 
 # ==========================================
-# PRIVACY FUNCTIONS
+# PRIVACY
 # ==========================================
 
 def mask_email(email_address):
@@ -117,21 +121,62 @@ async def safe_defer(interaction):
 
         return True
 
-    except discord.NotFound:
+    except discord.HTTPException as error:
 
         logging.warning(
-            "Interaction expired. Retry /create."
+            "Interaction failed: %s",
+            error.code
         )
 
         return False
 
-    except discord.HTTPException:
 
-        logging.warning(
-            "Discord interaction failed."
+# ==========================================
+# CREATE .COM EMAIL
+# ==========================================
+
+async def find_com_email():
+
+    for attempt in range(
+        1,
+        MAX_CREATE_ATTEMPTS + 1
+    ):
+
+        logging.info(
+            "Email creation attempt %s/%s",
+            attempt,
+            MAX_CREATE_ATTEMPTS
         )
 
-        return False
+        data = await api_request(
+            "POST",
+            f"{API}/api/email-box"
+        )
+
+        if isinstance(data, dict):
+
+            if isinstance(data.get("data"), dict):
+                data = data["data"]
+
+            email_address = str(
+                data.get("email") or ""
+            ).strip()
+
+            inbox_uuid = data.get("uuid")
+
+            if (
+                email_address
+                and inbox_uuid
+                and is_com_email(email_address)
+            ):
+
+                return email_address, str(inbox_uuid)
+
+        if attempt < MAX_CREATE_ATTEMPTS:
+
+            await asyncio.sleep(RETRY_DELAY)
+
+    return None, None
 
 
 # ==========================================
@@ -214,7 +259,7 @@ def extract_otp(message):
 
 
 # ==========================================
-# VERIFICATION LINK DETECTION
+# VERIFICATION LINKS
 # ==========================================
 
 def valid_https_url(url):
@@ -274,14 +319,14 @@ def extract_verification_link(message):
             label
         )
 
-        if not valid_https_url(url):
-            continue
+        if valid_https_url(url):
 
-        if any(
-            word in (url + " " + label).lower()
-            for word in keywords
-        ):
-            return url
+            if any(
+                word in (url + " " + label).lower()
+                for word in keywords
+            ):
+
+                return url
 
     links = re.findall(
         r'https://[^\s<>"\']+',
@@ -290,20 +335,20 @@ def extract_verification_link(message):
 
     for url in links:
 
-        if not valid_https_url(url):
-            continue
+        if valid_https_url(url):
 
-        if any(
-            word in url.lower()
-            for word in keywords
-        ):
-            return url
+            if any(
+                word in url.lower()
+                for word in keywords
+            ):
+
+                return url
 
     return None
 
 
 # ==========================================
-# PRIVATE VERIFICATION LINK BUTTON
+# PRIVATE VERIFICATION VIEW
 # ==========================================
 
 class PrivateVerificationView(discord.ui.View):
@@ -378,16 +423,12 @@ class EmailView(discord.ui.View):
             self.add_item(verify_button)
 
 
-    # ======================================
-    # CHECK OWNER
-    # ======================================
-
     async def interaction_check(self, interaction):
 
         if interaction.user.id != self.owner_id:
 
             await interaction.response.send_message(
-                "❌ Access denied! "
+                "🔒 Access denied!\n"
                 "This email belongs to another user.",
                 ephemeral=True
             )
@@ -396,10 +437,6 @@ class EmailView(discord.ui.View):
 
         return True
 
-
-    # ======================================
-    # COPY EMAIL
-    # ======================================
 
     async def copy_email(self, interaction):
 
@@ -411,16 +448,12 @@ class EmailView(discord.ui.View):
         )
 
 
-    # ======================================
-    # COPY OTP
-    # ======================================
-
     async def copy_otp(self, interaction):
 
         if not self.otp:
 
             await interaction.response.send_message(
-                "❌ OTP unavailable.",
+                "OTP unavailable.",
                 ephemeral=True
             )
 
@@ -434,16 +467,12 @@ class EmailView(discord.ui.View):
         )
 
 
-    # ======================================
-    # PRIVATE VERIFICATION
-    # ======================================
-
     async def verify_email(self, interaction):
 
         if not self.verification_link:
 
             await interaction.response.send_message(
-                "❌ Verification link unavailable.",
+                "Verification link unavailable.",
                 ephemeral=True
             )
 
@@ -454,9 +483,9 @@ class EmailView(discord.ui.View):
         ).hostname
 
         await interaction.response.send_message(
-            f"🔗 Your private verification link\n"
+            f"🔗 Private verification link\n"
             f"Website: `{hostname}`\n"
-            f"Check that you trust this website.",
+            f"Open only if you trust this website.",
             view=PrivateVerificationView(
                 self.verification_link
             ),
@@ -473,7 +502,7 @@ class EmailView(discord.ui.View):
     ):
 
         logging.warning(
-            "Button interaction failed: %s",
+            "Button failed: %s",
             type(error).__name__
         )
 
@@ -482,7 +511,7 @@ class EmailView(discord.ui.View):
             try:
 
                 await interaction.response.send_message(
-                    "❌ Button unavailable. Please retry.",
+                    "Button unavailable. Please retry.",
                     ephemeral=True
                 )
 
@@ -491,7 +520,7 @@ class EmailView(discord.ui.View):
 
 
 # ==========================================
-# PROFILE EMBED
+# PUBLIC EMBED
 # ==========================================
 
 def create_embed(title, color, inbox):
@@ -524,19 +553,19 @@ def create_embed(title, color, inbox):
     )
 
     embed.set_footer(
-        text="Team Emails • Privacy Protected"
+        text="Team Emails • Private Access"
     )
 
     return embed
 
 
 # ==========================================
-# CREATE EMAIL COMMAND
+# CREATE COMMAND
 # ==========================================
 
 @bot.tree.command(
     name="create",
-    description="Create a private .com temporary email"
+    description="Create a private .com email"
 )
 async def create_email(
     interaction: discord.Interaction
@@ -545,46 +574,54 @@ async def create_email(
     if not await safe_defer(interaction):
         return
 
-    try:
+    user_id = interaction.user.id
 
-        data = await api_request(
-            "POST",
-            f"{API}/api/email-box"
+    if user_id in creating_users:
+
+        await interaction.edit_original_response(
+            content="⏳ Your email request is already processing."
         )
 
-        if not isinstance(data, dict):
+        return
 
-            raise ValueError(
-                "Unexpected API response"
-            )
+    creating_users.add(user_id)
 
-        if isinstance(data.get("data"), dict):
-            data = data["data"]
+    try:
 
-        email_address = str(
-            data.get("email") or ""
-        ).strip()
+        # Single private progress message
 
-        inbox_uuid = data.get("uuid")
+        progress_embed = discord.Embed(
+            title="⏳ Creating Your Email",
+            description=(
+                "Searching for an available .com email.\n"
+                "Please wait..."
+            ),
+            color=discord.Color.blue()
+        )
+
+        await interaction.edit_original_response(
+            embed=progress_embed
+        )
+
+        # Search for .com without rejection messages
+
+        email_address, inbox_uuid = (
+            await find_com_email()
+        )
 
         if not email_address or not inbox_uuid:
 
-            raise ValueError(
-                "Email or UUID missing"
+            unavailable_embed = discord.Embed(
+                title="Email Currently Unavailable",
+                description=(
+                    "No .com email is available right now.\n"
+                    "Please try again later."
+                ),
+                color=discord.Color.orange()
             )
 
-        # Only accept .com email addresses
-
-        if not is_com_email(email_address):
-
-            logging.info(
-                "Non-.com email rejected"
-            )
-
-            await interaction.followup.send(
-                "❌ Only .com emails are allowed.\n"
-                "Please try /create again.",
-                ephemeral=True
+            await interaction.edit_original_response(
+                embed=unavailable_embed
             )
 
             return
@@ -593,19 +630,19 @@ async def create_email(
             "email": email_address,
             "channel_id": interaction.channel_id,
             "seen": set(),
-            "user_id": interaction.user.id,
+            "user_id": user_id,
             "username": interaction.user.display_name,
             "avatar_url": str(
                 interaction.user.display_avatar.url
             )
         }
 
-        active_inboxes[str(inbox_uuid)] = inbox
+        active_inboxes[inbox_uuid] = inbox
 
-        # PRIVATE: Full email
+        # Full email: owner only
 
         private_embed = discord.Embed(
-            title="📧 Your Temporary Email",
+            title="✅ Your Temporary Email",
             description=f"```{email_address}```",
             color=discord.Color.green()
         )
@@ -615,16 +652,18 @@ async def create_email(
         )
 
         private_embed.set_footer(
-            text="Only you can see this email"
+            text="Only you can see the full email"
         )
 
-        await interaction.followup.send(
+        await interaction.edit_original_response(
             embed=private_embed,
-            ephemeral=True,
-            allowed_mentions=NO_MENTIONS
+            view=EmailView(
+                owner_id=user_id,
+                email_address=email_address
+            )
         )
 
-        # PUBLIC: Masked email
+        # Masked email: public channel
 
         public_embed = create_embed(
             "📩 New Email Created",
@@ -638,45 +677,80 @@ async def create_email(
             inline=False
         )
 
-        view = EmailView(
-            owner_id=inbox["user_id"],
-            email_address=email_address
-        )
-
         if interaction.channel is not None:
 
             await interaction.channel.send(
                 embed=public_embed,
-                view=view,
+                view=EmailView(
+                    owner_id=user_id,
+                    email_address=email_address
+                ),
                 allowed_mentions=NO_MENTIONS
             )
 
         logging.info(
-            "Inbox created successfully: %s",
+            "Inbox created: %s",
             mask_email(email_address)
         )
 
-    except Exception as error:
+    except aiohttp.ClientResponseError as error:
 
         logging.warning(
-            "Email creation failed: %s",
-            type(error).__name__
+            "Email API HTTP status: %s",
+            error.status
         )
+
+        message = (
+            "Email service temporarily unavailable."
+        )
+
+        if error.status == 429:
+
+            message = (
+                "Email service is busy. "
+                "Please try again later."
+            )
 
         try:
 
-            await interaction.followup.send(
-                "❌ Email creation failed. "
-                "Please try again.",
-                ephemeral=True
+            await interaction.edit_original_response(
+                embed=discord.Embed(
+                    title="⚠️ Email Service",
+                    description=message,
+                    color=discord.Color.orange()
+                )
             )
 
         except discord.HTTPException:
             pass
 
+    except Exception as error:
+
+        logging.warning(
+            "Creation failed: %s",
+            type(error).__name__
+        )
+
+        try:
+
+            await interaction.edit_original_response(
+                embed=discord.Embed(
+                    title="⚠️ Service Unavailable",
+                    description="Please try again later.",
+                    color=discord.Color.orange()
+                )
+            )
+
+        except discord.HTTPException:
+            pass
+
+    finally:
+
+        creating_users.discard(user_id)
+
 
 # ==========================================
-# NORMALIZE API EMAIL LIST
+# NORMALIZE API RESPONSES
 # ==========================================
 
 def normalize_messages(messages):
@@ -707,10 +781,6 @@ def normalize_messages(messages):
     return None
 
 
-# ==========================================
-# NORMALIZE EMAIL DETAILS
-# ==========================================
-
 def normalize_message(message):
 
     for _ in range(4):
@@ -734,7 +804,7 @@ def normalize_message(message):
 
 
 # ==========================================
-# AUTOMATIC INBOX MONITORING
+# AUTOMATIC EMAIL MONITOR
 # ==========================================
 
 @tasks.loop(seconds=CHECK_INTERVAL)
@@ -744,7 +814,7 @@ async def check_inboxes():
         return
 
     logging.info(
-        "Checking %s active inboxes",
+        "Checking %s inboxes",
         len(active_inboxes)
     )
 
@@ -753,8 +823,6 @@ async def check_inboxes():
     ):
 
         try:
-
-            # Extra .com protection
 
             if not is_com_email(inbox["email"]):
                 continue
@@ -770,7 +838,7 @@ async def check_inboxes():
             if messages is None:
 
                 logging.warning(
-                    "Unexpected email list response"
+                    "Unexpected inbox response"
                 )
 
                 continue
@@ -788,11 +856,6 @@ async def check_inboxes():
                 mail_uuid = mail.get("uuid")
 
                 if not mail_uuid:
-
-                    logging.warning(
-                        "Email UUID missing"
-                    )
-
                     continue
 
                 mail_uuid = str(mail_uuid)
@@ -813,28 +876,12 @@ async def check_inboxes():
                     )
 
                     if message is None:
-
-                        logging.warning(
-                            "Unexpected email details"
-                        )
-
                         continue
-
-                    logging.info(
-                        "Email received successfully"
-                    )
-
-                    logging.info(
-                        "Email fields: %s",
-                        list(message.keys())
-                    )
 
                     otp = extract_otp(message)
 
                     verification_link = (
-                        extract_verification_link(
-                            message
-                        )
+                        extract_verification_link(message)
                     )
 
                     logging.info(
@@ -857,9 +904,7 @@ async def check_inboxes():
                             inbox["channel_id"]
                         )
 
-                    # ======================
-                    # OTP EMAIL
-                    # ======================
+                    # OTP NOTIFICATION
 
                     if otp:
 
@@ -879,14 +924,12 @@ async def check_inboxes():
                             name="📋 Status",
                             value=(
                                 "🟢 OTP received successfully\n"
-                                "🔒 Full OTP visible to owner only"
+                                "🔒 Full OTP is private"
                             ),
                             inline=False
                         )
 
-                    # ======================
-                    # VERIFICATION EMAIL
-                    # ======================
+                    # VERIFICATION NOTIFICATION
 
                     elif verification_link:
 
@@ -905,9 +948,7 @@ async def check_inboxes():
                             inline=False
                         )
 
-                    # ======================
-                    # NORMAL EMAIL
-                    # ======================
+                    # NORMAL EMAIL NOTIFICATION
 
                     else:
 
@@ -926,24 +967,16 @@ async def check_inboxes():
                             inline=False
                         )
 
-                    # Do not publish raw subject,
-                    # sender or body because they
-                    # may contain private information.
-
-                    view = EmailView(
-                        owner_id=inbox["user_id"],
-                        email_address=inbox["email"],
-                        otp=otp,
-                        verification_link=verification_link
-                    )
-
                     await channel.send(
                         embed=embed,
-                        view=view,
+                        view=EmailView(
+                            owner_id=inbox["user_id"],
+                            email_address=inbox["email"],
+                            otp=otp,
+                            verification_link=verification_link
+                        ),
                         allowed_mentions=NO_MENTIONS
                     )
-
-                    # Mark as seen only after delivery
 
                     inbox["seen"].add(mail_uuid)
 
@@ -959,6 +992,16 @@ async def check_inboxes():
                         type(error).__name__
                     )
 
+        except aiohttp.ClientResponseError as error:
+
+            logging.warning(
+                "Inbox API HTTP status: %s",
+                error.status
+            )
+
+            if error.status == 429:
+                return
+
         except Exception as error:
 
             logging.warning(
@@ -968,7 +1011,7 @@ async def check_inboxes():
 
 
 # ==========================================
-# WAIT UNTIL BOT IS READY
+# WAIT FOR BOT
 # ==========================================
 
 @check_inboxes.before_loop
@@ -1023,7 +1066,7 @@ async def on_ready():
         status=discord.Status.online,
         activity=discord.Activity(
             type=discord.ActivityType.watching,
-            name="Private Emails | /create"
+            name="Private .com Emails | /create"
         )
     )
 
@@ -1037,8 +1080,7 @@ async def on_ready():
 if not TOKEN:
 
     raise RuntimeError(
-        "DISCORD_TOKEN is missing "
-        "in Railway Variables"
+        "DISCORD_TOKEN missing in Railway Variables"
     )
 
 bot.run(TOKEN)
