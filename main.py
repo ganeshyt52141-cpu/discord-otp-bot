@@ -8,7 +8,6 @@ import discord
 
 from urllib.parse import urlparse
 from discord.ext import commands, tasks
-from discord import app_commands
 
 # ==========================================
 # CONFIGURATION
@@ -54,7 +53,7 @@ async def api_request(method, url):
 
 
 # ==========================================
-# SAFE DISCORD INTERACTION
+# SAFE INTERACTION
 # ==========================================
 
 async def safe_defer(interaction):
@@ -81,7 +80,7 @@ async def safe_defer(interaction):
     except discord.HTTPException as error:
 
         logging.error(
-            "Interaction response failed: %s",
+            "Interaction failed: %s",
             error
         )
 
@@ -89,20 +88,69 @@ async def safe_defer(interaction):
 
 
 # ==========================================
-# OTP DETECTION
+# IMPROVED OTP DETECTION
 # ==========================================
 
 def extract_otp(message):
 
-    subject = message.get("subject") or ""
-    body = message.get("html") or ""
-    text = message.get("text") or ""
+    subject = str(message.get("subject") or "")
+    body = str(message.get("html") or "")
+    text = str(message.get("text") or "")
+    plain = str(message.get("body") or "")
+    text_plain = str(message.get("textPlain") or "")
+    text_html = str(message.get("textHtml") or "")
 
-    body = html.unescape(body)
-    body = re.sub(r"<[^>]*>", " ", body)
+    content = html.unescape(
+        f"{subject} {body} {text} "
+        f"{plain} {text_plain} {text_html}"
+    )
 
-    content = subject + " " + body + " " + text
+    content = re.sub(
+        r"<[^>]*>",
+        " ",
+        content
+    )
 
+    content = re.sub(
+        r"[\u200b\u200c\u200d\ufeff]",
+        "",
+        content
+    )
+
+    content = re.sub(
+        r"\s+",
+        " ",
+        content
+    )
+
+    patterns = [
+        (
+            r"(?:OTP|verification code|security code|"
+            r"confirmation code|login code|passcode|"
+            r"authentication code|one.time password)"
+            r"\s*(?:is)?\s*[:\-]?\s*"
+            r"(\d{4,8})(?!\d)"
+        ),
+        (
+            r"(?<!\d)(\d{4,8})(?!\d)"
+            r"\s*(?:is your|is the)"
+            r"\s*(?:OTP|verification code|"
+            r"security code|login code)"
+        )
+    ]
+
+    for pattern in patterns:
+
+        match = re.search(
+            pattern,
+            content,
+            re.IGNORECASE
+        )
+
+        if match:
+            return match.group(1)
+
+    # Original six-digit fallback
     matches = re.findall(
         r"(?<!\d)\d{6}(?!\d)",
         content
@@ -117,11 +165,12 @@ def extract_otp(message):
 
 def extract_verification_link(message):
 
-    body = message.get("html") or ""
-    text = message.get("text") or ""
+    body = str(message.get("html") or "")
+    text = str(message.get("text") or "")
+    plain = str(message.get("body") or "")
 
     content = html.unescape(
-        body + " " + text
+        body + " " + text + " " + plain
     )
 
     keywords = (
@@ -254,7 +303,7 @@ class EmailView(discord.ui.View):
 
 
 # ==========================================
-# CREATE EMAIL COMMAND
+# CREATE EMAIL
 # ==========================================
 
 @bot.tree.command(
@@ -265,7 +314,6 @@ async def create_email(
     interaction: discord.Interaction
 ):
 
-    # Respond to Discord immediately
     if not await safe_defer(interaction):
         return
 
@@ -290,13 +338,11 @@ async def create_email(
             )
         }
 
-        # Private response
         await interaction.followup.send(
             f"Your temporary email:\n`{email_address}`",
             ephemeral=True
         )
 
-        # Email created embed
         embed = discord.Embed(
             title="📩 New Email Created",
             color=discord.Color.blue()
@@ -362,6 +408,11 @@ async def create_email(
 @tasks.loop(seconds=10)
 async def check_inboxes():
 
+    logging.info(
+        "Checking %s active inboxes",
+        len(active_inboxes)
+    )
+
     for inbox_uuid, inbox in list(
         active_inboxes.items()
     ):
@@ -374,6 +425,25 @@ async def check_inboxes():
                 f"{inbox_uuid}/emails"
             )
 
+            # NEW: API debugging
+            logging.info(
+                "Inbox response type: %s",
+                type(messages).__name__
+            )
+
+            # Support common wrapped API responses
+            if isinstance(messages, dict):
+
+                for key in ("emails", "messages", "data"):
+
+                    if isinstance(
+                        messages.get(key),
+                        list
+                    ):
+
+                        messages = messages[key]
+                        break
+
             if not isinstance(messages, list):
 
                 logging.warning(
@@ -382,11 +452,24 @@ async def check_inboxes():
 
                 continue
 
+            logging.info(
+                "Received emails count: %s",
+                len(messages)
+            )
+
             for mail in messages:
+
+                if not isinstance(mail, dict):
+                    continue
 
                 mail_uuid = mail.get("uuid")
 
                 if not mail_uuid:
+
+                    logging.warning(
+                        "Email UUID missing."
+                    )
+
                     continue
 
                 if mail_uuid in inbox["seen"]:
@@ -400,12 +483,63 @@ async def check_inboxes():
                         f"{inbox_uuid}/email/{mail_uuid}"
                     )
 
+                    if not isinstance(message, dict):
+
+                        logging.warning(
+                            "Unexpected email response."
+                        )
+
+                        continue
+
+                    # Support wrapped email objects
+                    if isinstance(
+                        message.get("data"),
+                        dict
+                    ):
+                        message = message["data"]
+
+                    if isinstance(
+                        message.get("email"),
+                        dict
+                    ):
+                        message = message["email"]
+
+                    logging.info(
+                        "Email received successfully"
+                    )
+
+                    logging.info(
+                        "Email fields: %s",
+                        list(message.keys())
+                    )
+
                     otp = extract_otp(message)
 
                     verification_link = (
                         extract_verification_link(
                             message
                         )
+                    )
+
+                    # NEW: OTP debugging
+                    logging.info(
+                        "OTP detected: %s",
+                        bool(otp)
+                    )
+
+                    logging.info(
+                        "Verification link detected: %s",
+                        bool(verification_link)
+                    )
+
+                    logging.info(
+                        "HTML available: %s",
+                        bool(message.get("html"))
+                    )
+
+                    logging.info(
+                        "Text available: %s",
+                        bool(message.get("text"))
                     )
 
                     channel = bot.get_channel(
@@ -418,7 +552,7 @@ async def check_inboxes():
                             inbox["channel_id"]
                         )
 
-                    # OTP RECEIVED
+                    # OTP EMAIL
                     if otp:
 
                         embed = discord.Embed(
@@ -438,7 +572,7 @@ async def check_inboxes():
                             inline=False
                         )
 
-                    # VERIFICATION LINK RECEIVED
+                    # VERIFICATION EMAIL
                     elif verification_link:
 
                         embed = discord.Embed(
@@ -469,7 +603,7 @@ async def check_inboxes():
                             inline=False
                         )
 
-                    # NORMAL EMAIL RECEIVED
+                    # NORMAL EMAIL
                     else:
 
                         embed = discord.Embed(
@@ -520,7 +654,7 @@ async def check_inboxes():
                         inline=False
                     )
 
-                    # SEND WITH BUTTONS
+                    # SEND DISCORD MESSAGE
                     if otp or verification_link:
 
                         view = EmailView(
@@ -548,7 +682,7 @@ async def check_inboxes():
                             )
                         )
 
-                    # Mark seen after successful delivery
+                    # Prevent duplicate notifications
                     inbox["seen"].add(mail_uuid)
 
                     logging.info(
@@ -581,7 +715,7 @@ async def before_check():
 
 
 # ==========================================
-# BOT READY EVENT
+# BOT READY
 # ==========================================
 
 @bot.event
@@ -629,9 +763,7 @@ async def on_ready():
         )
     )
 
-    logging.info(
-        "Bot is ready!"
-    )
+    logging.info("Bot is ready!")
 
 
 # ==========================================
