@@ -1248,14 +1248,19 @@ async def create_inbox(
 
         return
 
-    except Exception as error:
+except Exception as error:
 
+    logger.warning(
+        "Create failed | Provider: %s | Error: %s",
+        provider_name,
+        type(error).__name__
+    )
+
+    if isinstance(error, ValueError):
         logger.warning(
-            "Create failed | Provider: %s | Error: %s",
-            provider_name,
-            type(error).__name__
+            "Mail creation validation failed: %s",
+            str(error)
         )
-
         await interaction.edit_original_response(
             content="❌ Email creation failed. Check Railway logs."
         )
