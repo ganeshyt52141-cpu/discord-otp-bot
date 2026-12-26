@@ -5,6 +5,7 @@ import html
 import time
 import json
 import hashlib
+import quopri
 import asyncio
 import logging
 from html.parser import HTMLParser
@@ -260,14 +261,45 @@ def strings(value, depth=0):
     return []
 
 
+def decode_email_body(value, explicitly_qp=False):
+    """Decode MIME quoted-printable before parsing URLs or visible text.
+
+    Only decode when declared or when recognizable encoding is present.
+    A normal URL may legitimately contain an equals sign or percent escapes.
+    """
+    soft_break = re.search(r"=\r?\n(?=\S)", value)
+    encoded_equals = re.search(r"=3D", value, re.I)
+    encoded_html_attr = re.search(r"\b(?:href|src|class|style)=3D[\"']", value, re.I)
+    if not (explicitly_qp or encoded_html_attr or (soft_break and encoded_equals)):
+        return value
+    # A soft break joins the existing continuation; it cannot recover missing data.
+    decoded = quopri.decodestring(value.encode("utf-8"))
+    try:
+        return decoded.decode("utf-8")
+    except UnicodeDecodeError:
+        return decoded.decode("latin-1")
+
+
 def extract_message(message):
+    encoding = str(message.get("content_transfer_encoding") or
+                   message.get("contentTransferEncoding") or
+                   message.get("Content-Transfer-Encoding") or "").lower()
+    headers = message.get("headers")
+    if isinstance(headers, dict):
+        encoding += " " + str(next((v for k, v in headers.items()
+                                     if str(k).lower() == "content-transfer-encoding"), ""))
+    explicitly_qp = "quoted-printable" in encoding.lower()
+
+    def bodies(value):
+        return [decode_email_body(part, explicitly_qp) for part in strings(value)]
+
     plain, markup, candidates = [], [], []
     for key in ("text", "textPlain", "text_plain", "plainText", "bodyText", "body_text", "plain"):
-        plain.extend(strings(message.get(key)))
+        plain.extend(bodies(message.get(key)))
     for key in ("html", "textHtml", "text_html", "htmlBody", "bodyHtml", "body_html"):
-        markup.extend(strings(message.get(key)))
+        markup.extend(bodies(message.get(key)))
     for key in ("body", "content", "message"):
-        for part in strings(message.get(key)):
+        for part in bodies(message.get(key)):
             if re.search(r"</?[A-Za-z][^>]*>", part):
                 markup.append(part)
             else:
@@ -286,14 +318,15 @@ def extract_message(message):
     text = "\n\n".join(dict.fromkeys(plain)).strip()
     if not text:
         text = "\n\n".join(dict.fromkeys(rendered)).strip()
+    body_text = text
     if not text and isinstance(message.get("intro"), str):
-        text = message["intro"].strip()
+        text = "Preview only (full body unavailable):\n" + message["intro"].strip()
     text = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text)
     for key in ("verification_link", "verificationLink", "links", "link", "url"):
-        candidates.extend(strings(message.get(key)))
+        candidates.extend(bodies(message.get(key)))
     # Scan readable text too, including URLs rendered across HTML tags.
     url_pattern = r'https://[^\s<>"\x27]+'
-    combined = "\n".join(plain + rendered + [text, str(message.get("subject") or "")])
+    combined = "\n".join(plain + rendered + [body_text, str(message.get("subject") or "")])
     candidates.extend(re.findall(url_pattern, html.unescape(combined), re.I))
     links = []
     for candidate in candidates:
