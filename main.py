@@ -2,6 +2,7 @@ import os
 import re
 import io
 import html
+import time
 import asyncio
 import logging
 
@@ -10,7 +11,6 @@ import discord
 
 from html.parser import HTMLParser
 from urllib.parse import urlparse, quote
-
 from discord.ext import commands, tasks
 
 
@@ -38,7 +38,7 @@ active_inboxes = {}
 
 
 # ==========================================
-# BOT
+# BOT CLASS
 # ==========================================
 
 class MailBot(commands.Bot):
@@ -52,24 +52,38 @@ class MailBot(commands.Bot):
         )
 
         try:
+
             await self.tree.sync()
 
             logger.info("Slash commands synced")
 
-        except discord.HTTPException:
-            logger.exception("Slash command sync failed")
+        except discord.HTTPException as error:
+
+            logger.warning(
+                "Slash sync failed: HTTP %s",
+                error.status
+            )
 
         if not check_inboxes.is_running():
+
             check_inboxes.start()
+
+            logger.info("Inbox monitoring started")
 
     async def close(self):
 
         if check_inboxes.is_running():
+
             check_inboxes.cancel()
 
-        session = getattr(self, "http_session", None)
+        session = getattr(
+            self,
+            "http_session",
+            None
+        )
 
         if session and not session.closed:
+
             await session.close()
 
         await super().close()
@@ -83,7 +97,7 @@ bot = MailBot(
 
 
 # ==========================================
-# PRIVACY MASKING
+# EMAIL MASKING
 # ==========================================
 
 def mask_email(email):
@@ -91,6 +105,7 @@ def mask_email(email):
     email = str(email)
 
     if len(email) <= 6:
+
         return "*" * len(email)
 
     return (
@@ -100,11 +115,16 @@ def mask_email(email):
     )
 
 
+# ==========================================
+# OTP MASKING
+# ==========================================
+
 def mask_otp(otp):
 
     otp = str(otp)
 
     if len(otp) <= 2:
+
         return "*" * len(otp)
 
     return (
@@ -131,70 +151,86 @@ async def api_request(method, path):
 
 
 # ==========================================
-# NORMALIZE API RESPONSE
+# INTERACTION ACKNOWLEDGEMENT
 # ==========================================
 
-def normalize_messages(data, depth=0):
+async def safe_defer(interaction):
 
-    if depth > 6:
-        return None
+    age = (
+        discord.utils.utcnow()
+        - interaction.created_at
+    ).total_seconds()
 
-    if isinstance(data, list):
-        return data
+    logger.info(
+        "Interaction age: %.2f seconds",
+        age
+    )
 
-    if isinstance(data, dict):
+    try:
 
-        for key in (
-            "emails",
-            "messages",
-            "data",
-            "items",
-            "results"
-        ):
+        await interaction.response.defer(
+            ephemeral=True,
+            thinking=True
+        )
 
-            value = data.get(key)
+        logger.info(
+            "Interaction acknowledged"
+        )
 
-            if isinstance(value, list):
-                return value
+        return True
 
-            if isinstance(value, dict):
+    except discord.NotFound as error:
 
-                result = normalize_messages(
-                    value,
-                    depth + 1
-                )
+        logger.warning(
+            "Interaction rejected | HTTP %s | Code %s",
+            error.status,
+            error.code
+        )
 
-                if result is not None:
-                    return result
+        return False
 
-    return None
+    except discord.HTTPException as error:
+
+        logger.warning(
+            "Interaction failed | HTTP %s | Code %s",
+            error.status,
+            error.code
+        )
+
+        return False
 
 
-def normalize_email(data):
+# ==========================================
+# TEST COMMAND
+# ==========================================
 
-    if not isinstance(data, dict):
-        return None
+@bot.tree.command(
+    name="ping",
+    description="Test Discord bot connection"
+)
+async def ping(interaction: discord.Interaction):
 
-    message = dict(data)
+    age = (
+        discord.utils.utcnow()
+        - interaction.created_at
+    ).total_seconds()
 
-    for _ in range(6):
+    try:
 
-        nested_key = None
+        await interaction.response.send_message(
+            f"🏓 Bot is working!\n"
+            f"Gateway latency: {bot.latency * 1000:.0f} ms",
+            ephemeral=True
+        )
 
-        for key in ("data", "email", "message"):
+    except discord.HTTPException as error:
 
-            if isinstance(message.get(key), dict):
-                nested_key = key
-                break
-
-        if nested_key is None:
-            break
-
-        nested = message.pop(nested_key)
-
-        message.update(nested)
-
-    return message
+        logger.warning(
+            "Ping failed | Age %.2f | HTTP %s | Code %s",
+            age,
+            error.status,
+            error.code
+        )
 
 
 # ==========================================
@@ -210,37 +246,54 @@ class EmailParser(HTMLParser):
         )
 
         self.text_parts = []
+
         self.links = []
+
         self.hidden_depth = 0
 
     def handle_starttag(self, tag, attrs):
 
         tag = tag.lower()
 
-        if tag in ("script", "style", "head"):
+        if tag in (
+            "script",
+            "style",
+            "head"
+        ):
+
             self.hidden_depth += 1
+
             return
 
         if self.hidden_depth:
+
             return
 
         attrs = dict(attrs)
 
-        # Extract verification button URLs
+        # Extract verification button URL
 
         if tag == "a":
 
             url = attrs.get("href")
 
             if url:
+
                 self.links.append(url)
 
-        # Preserve line breaks
+        # Preserve text formatting
 
         if tag in (
-            "br", "p", "div", "li",
-            "tr", "h1", "h2", "h3",
-            "h4", "section"
+            "br",
+            "p",
+            "div",
+            "li",
+            "tr",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "section"
         ):
 
             self.text_parts.append("\n")
@@ -249,7 +302,11 @@ class EmailParser(HTMLParser):
 
         tag = tag.lower()
 
-        if tag in ("script", "style", "head"):
+        if tag in (
+            "script",
+            "style",
+            "head"
+        ):
 
             self.hidden_depth = max(
                 0,
@@ -259,14 +316,22 @@ class EmailParser(HTMLParser):
             return
 
         if self.hidden_depth:
+
             return
 
-        if tag in ("p", "div", "li", "tr"):
+        if tag in (
+            "p",
+            "div",
+            "li",
+            "tr"
+        ):
+
             self.text_parts.append("\n")
 
     def handle_data(self, data):
 
         if not self.hidden_depth:
+
             self.text_parts.append(data)
 
     def get_text(self):
@@ -277,10 +342,11 @@ class EmailParser(HTMLParser):
 
 
 # ==========================================
-# EMAIL BODY FIELDS
+# BODY FIELD SUPPORT
 # ==========================================
 
 BODY_FIELDS = (
+
     "text",
     "html",
     "body",
@@ -289,26 +355,36 @@ BODY_FIELDS = (
     "textHtml",
     "text_plain",
     "text_html",
-    "bodyHtml",
     "bodyText",
-    "body_html",
+    "bodyHtml",
     "body_text",
+    "body_html",
     "plainText",
     "htmlBody",
     "textBody",
     "plain",
     "message"
+
 )
 
+
+# ==========================================
+# COLLECT STRING CONTENT
+# ==========================================
 
 def collect_strings(value, depth=0):
 
     if depth > 6:
+
         return []
 
     if isinstance(value, str):
 
-        return [value] if value.strip() else []
+        if value.strip():
+
+            return [value]
+
+        return []
 
     if isinstance(value, dict):
 
@@ -317,7 +393,10 @@ def collect_strings(value, depth=0):
         for item in value.values():
 
             results.extend(
-                collect_strings(item, depth + 1)
+                collect_strings(
+                    item,
+                    depth + 1
+                )
             )
 
         return results
@@ -329,13 +408,20 @@ def collect_strings(value, depth=0):
         for item in value:
 
             results.extend(
-                collect_strings(item, depth + 1)
+                collect_strings(
+                    item,
+                    depth + 1
+                )
             )
 
         return results
 
     return []
 
+
+# ==========================================
+# GET EMAIL BODY
+# ==========================================
 
 def get_body_parts(message):
 
@@ -355,12 +441,12 @@ def get_body_parts(message):
 
 
 # ==========================================
-# EXTRACT EMAIL TEXT
+# EXTRACT MESSAGE TEXT
 # ==========================================
 
 def extract_text(message):
 
-    parts = []
+    texts = []
 
     for body in get_body_parts(message):
 
@@ -369,6 +455,7 @@ def extract_text(message):
         try:
 
             parser.feed(body)
+
             parser.close()
 
             text = parser.get_text()
@@ -395,12 +482,15 @@ def extract_text(message):
             r"\n{3,}",
             "\n\n",
             text
-        ).strip()
+        )
 
-        if text and text not in parts:
-            parts.append(text)
+        text = text.strip()
 
-    return "\n\n".join(parts)
+        if text and text not in texts:
+
+            texts.append(text)
+
+    return "\n\n".join(texts)
 
 
 # ==========================================
@@ -413,7 +503,7 @@ def extract_https_links(message):
 
     parts = get_body_parts(message)
 
-    # Direct verification link fields
+    # API fields containing direct links
 
     for field in (
         "verification_link",
@@ -432,15 +522,19 @@ def extract_https_links(message):
     subject = message.get("subject")
 
     if isinstance(subject, str):
+
         parts.append(subject)
 
     for body in parts:
+
+        # Extract HTML button links
 
         parser = EmailParser()
 
         try:
 
             parser.feed(body)
+
             parser.close()
 
             candidates.extend(
@@ -448,49 +542,60 @@ def extract_https_links(message):
             )
 
         except Exception:
+
             pass
 
-        # URLs directly inside email text
+        # Extract links from plain text
+
+        decoded = html.unescape(body)
 
         candidates.extend(
+
             re.findall(
                 r'https://[^\s<>"\']+',
-                html.unescape(body),
+                decoded,
                 flags=re.IGNORECASE
             )
+
         )
 
     links = []
 
     for candidate in candidates:
 
-        url = html.unescape(
+        link = html.unescape(
             str(candidate)
         ).strip()
 
         try:
 
-            parsed = urlparse(url)
+            parsed = urlparse(link)
 
             if parsed.scheme.lower() != "https":
+
                 continue
 
             if not parsed.hostname:
+
                 continue
 
             if parsed.username or parsed.password:
+
                 continue
 
             if any(
                 char.isspace()
-                for char in url
+                for char in link
             ):
+
                 continue
 
-            if url not in links:
-                links.append(url)
+            if link not in links:
+
+                links.append(link)
 
         except ValueError:
+
             continue
 
     return links
@@ -503,17 +608,22 @@ def extract_https_links(message):
 def is_verification_link(url):
 
     keywords = (
+
         "verify",
         "verification",
         "confirm",
         "activate",
         "activation",
         "validate"
+
     )
 
     return any(
+
         word in url.lower()
+
         for word in keywords
+
     )
 
 
@@ -521,16 +631,17 @@ def is_verification_link(url):
 # OTP DETECTION
 # ==========================================
 
-def extract_otp(message, text=None):
+def extract_otp(message, text):
 
     subject = str(
         message.get("subject") or ""
     )
 
-    if text is None:
-        text = extract_text(message)
-
-    content = subject + "\n" + text
+    content = (
+        subject
+        + "\n"
+        + text
+    )
 
     # Ignore numbers inside URLs
 
@@ -556,7 +667,7 @@ def extract_otp(message, text=None):
             r"(?<!\d)(\d{4,8})(?!\d)"
             r"\s*(?:is your|is the)"
             r"\s*(?:OTP|verification code|"
-            r"security code|login code)"
+            r"security code)"
         )
 
     ]
@@ -566,13 +677,14 @@ def extract_otp(message, text=None):
         match = re.search(
             pattern,
             content,
-            re.IGNORECASE
+            flags=re.IGNORECASE
         )
 
         if match:
+
             return match.group(1)
 
-    # Original six-digit fallback
+    # Six-digit fallback
 
     match = re.search(
         r"(?<!\d)\d{6}(?!\d)",
@@ -580,13 +692,14 @@ def extract_otp(message, text=None):
     )
 
     if match:
+
         return match.group(0)
 
     return None
 
 
 # ==========================================
-# SENDER FORMATTING
+# FORMAT SENDER
 # ==========================================
 
 def format_sender(value):
@@ -594,18 +707,27 @@ def format_sender(value):
     if isinstance(value, dict):
 
         name = (
+
             value.get("name")
+
             or value.get("displayName")
+
             or ""
+
         )
 
         address = (
+
             value.get("address")
+
             or value.get("email")
+
             or ""
+
         )
 
         if name and address:
+
             return f"{name} <{address}>"
 
         return str(
@@ -618,17 +740,20 @@ def format_sender(value):
 
 
 # ==========================================
-# PRIVATE DISCORD RESPONSE
+# PRIVATE MESSAGE OUTPUT
 # ==========================================
 
 async def send_private_text(
     interaction,
     title,
     content,
-    filename
+    filename,
+    clickable=False
 ):
 
-    content = str(content or "")
+    content = str(
+        content or ""
+    )
 
     if not content.strip():
 
@@ -639,22 +764,48 @@ async def send_private_text(
 
         return
 
-    # Large messages are sent as TXT
+    # Long messages as TXT attachment
 
     if len(content) > 1700:
 
         file = discord.File(
+
             io.BytesIO(
                 content.encode("utf-8")
             ),
+
             filename=filename
+
         )
 
         await interaction.response.send_message(
+
             f"**{title}**\n"
-            "Full message is attached.",
+            "Full message attached below.",
+
             file=file,
+
             ephemeral=True
+
+        )
+
+        return
+
+    # Links shown directly for copying
+
+    if clickable:
+
+        await interaction.response.send_message(
+
+            f"**{title}**\n\n"
+            f"{content}",
+
+            ephemeral=True,
+
+            suppress_embeds=True,
+
+            allowed_mentions=discord.AllowedMentions.none()
+
         )
 
         return
@@ -665,15 +816,19 @@ async def send_private_text(
     )
 
     await interaction.response.send_message(
+
         f"**{title}**\n"
         f"```{safe_content}```",
+
         ephemeral=True,
+
         suppress_embeds=True
+
     )
 
 
 # ==========================================
-# DISCORD BUTTONS
+# DISCORD OWNER BUTTONS
 # ==========================================
 
 class EmailView(discord.ui.View):
@@ -694,20 +849,31 @@ class EmailView(discord.ui.View):
         )
 
         self.owner_id = owner_id
+
         self.email = email
+
         self.otp = otp
+
         self.links = links or []
+
         self.text = text or ""
+
         self.subject = subject or ""
+
         self.sender = sender or "Unknown"
 
         # Show Email
 
         self.add_button(
+
             "Show Email",
+
             "📧",
+
             discord.ButtonStyle.primary,
+
             self.show_email
+
         )
 
         # Show OTP
@@ -715,10 +881,15 @@ class EmailView(discord.ui.View):
         if self.otp:
 
             self.add_button(
+
                 "Show OTP",
+
                 "🔐",
+
                 discord.ButtonStyle.success,
+
                 self.show_otp
+
             )
 
         # Show Links
@@ -726,22 +897,31 @@ class EmailView(discord.ui.View):
         if self.links:
 
             self.add_button(
+
                 "Show Links",
+
                 "🔗",
+
                 discord.ButtonStyle.secondary,
+
                 self.show_links
+
             )
 
-        # Show Text
+        # Show Text always available
+        # for incoming emails
 
-        if self.text or self.subject or self.links:
+        self.add_button(
 
-            self.add_button(
-                "Show Text",
-                "📝",
-                discord.ButtonStyle.secondary,
-                self.show_text
-            )
+            "Show Text",
+
+            "📝",
+
+            discord.ButtonStyle.secondary,
+
+            self.show_text
+
+        )
 
     def add_button(
         self,
@@ -752,16 +932,22 @@ class EmailView(discord.ui.View):
     ):
 
         button = discord.ui.Button(
+
             label=label,
+
             emoji=emoji,
+
             style=style
+
         )
 
         button.callback = callback
 
         self.add_item(button)
 
-    # Only inbox owner can use buttons
+    # ======================================
+    # OWNER CHECK
+    # ======================================
 
     async def interaction_check(
         self,
@@ -771,16 +957,21 @@ class EmailView(discord.ui.View):
         if interaction.user.id != self.owner_id:
 
             await interaction.response.send_message(
+
                 "🔒 Access denied.\n"
                 "Only the inbox owner can view this.",
+
                 ephemeral=True
+
             )
 
             return False
 
         return True
 
-    # Show full email address
+    # ======================================
+    # SHOW EMAIL
+    # ======================================
 
     async def show_email(
         self,
@@ -788,13 +979,20 @@ class EmailView(discord.ui.View):
     ):
 
         await send_private_text(
+
             interaction,
+
             "📧 Your Email",
+
             self.email,
+
             "email.txt"
+
         )
 
-    # Show OTP
+    # ======================================
+    # SHOW OTP
+    # ======================================
 
     async def show_otp(
         self,
@@ -802,13 +1000,20 @@ class EmailView(discord.ui.View):
     ):
 
         await send_private_text(
+
             interaction,
+
             "🔐 Your OTP",
+
             self.otp,
+
             "otp.txt"
+
         )
 
-    # Show all verification and HTTPS links
+    # ======================================
+    # SHOW LINKS
+    # ======================================
 
     async def show_links(
         self,
@@ -817,30 +1022,45 @@ class EmailView(discord.ui.View):
 
         parts = []
 
-        for index, url in enumerate(
+        for index, link in enumerate(
             self.links,
             start=1
         ):
 
             label = (
+
                 "Possible Verification Link"
-                if is_verification_link(url)
+
+                if is_verification_link(link)
+
                 else "HTTPS Link"
+
             )
 
             parts.append(
+
                 f"Link {index} - {label}\n"
-                f"{url}"
+                f"{link}"
+
             )
 
         await send_private_text(
+
             interaction,
+
             "🔗 Your Email Links",
+
             "\n\n".join(parts),
-            "email_links.txt"
+
+            "email_links.txt",
+
+            clickable=True
+
         )
 
-    # Show full email like the temp mail app
+    # ======================================
+    # SHOW COMPLETE EMAIL MESSAGE
+    # ======================================
 
     async def show_text(
         self,
@@ -859,44 +1079,62 @@ class EmailView(discord.ui.View):
 
             "Message:",
 
-            self.text or "No plain text content available"
+            self.text or "No text content"
 
         ]
 
         if self.otp:
 
             parts.extend([
+
                 "",
-                "OTP:",
-                self.otp
+
+                f"OTP: {self.otp}"
+
             ])
 
         if self.links:
 
             parts.extend([
+
                 "",
+
                 "Verification / HTTPS Links:"
+
             ])
 
-            for index, url in enumerate(
+            for index, link in enumerate(
                 self.links,
                 start=1
             ):
 
                 parts.extend([
+
                     "",
+
                     f"Link {index}:",
-                    url
+
+                    link
+
                 ])
 
         await send_private_text(
+
             interaction,
+
             "📝 Your Private Email Message",
+
             "\n".join(parts),
-            "email_message.txt"
+
+            "email_message.txt",
+
+            clickable=True
+
         )
 
-    # Button errors
+    # ======================================
+    # BUTTON ERROR HANDLING
+    # ======================================
 
     async def on_error(
         self,
@@ -906,8 +1144,11 @@ class EmailView(discord.ui.View):
     ):
 
         logger.warning(
+
             "Button error: %s",
+
             type(error).__name__
+
         )
 
         if not interaction.response.is_done():
@@ -915,11 +1156,15 @@ class EmailView(discord.ui.View):
             try:
 
                 await interaction.response.send_message(
+
                     "Button failed. Please try again.",
+
                     ephemeral=True
+
                 )
 
             except discord.HTTPException:
+
                 pass
 
 
@@ -930,23 +1175,30 @@ class EmailView(discord.ui.View):
 def add_profile(embed, inbox):
 
     embed.set_author(
+
         name=inbox["username"],
+
         icon_url=inbox["avatar_url"]
+
     )
 
     embed.set_thumbnail(
+
         url=inbox["avatar_url"]
+
     )
 
     embed.set_footer(
-        text="🔒 Private inbox"
+
+        text="🔒 Private Email Inbox"
+
     )
 
     embed.timestamp = discord.utils.utcnow()
 
 
 # ==========================================
-# CREATE EMAIL
+# CREATE EMAIL COMMAND
 # ==========================================
 
 @bot.tree.command(
@@ -957,48 +1209,46 @@ async def create_email(
     interaction: discord.Interaction
 ):
 
-    try:
-
-        await interaction.response.defer(
-            ephemeral=True,
-            thinking=True
-        )
-
-    except discord.NotFound:
-
-        logger.warning(
-            "Interaction expired"
-        )
-
-        return
-
-    except discord.HTTPException:
-
-        logger.warning(
-            "Interaction response failed"
-        )
+    if not await safe_defer(interaction):
 
         return
 
     try:
 
         data = await api_request(
+
             "POST",
+
             "/api/email-box"
+
         )
 
         if not isinstance(data, dict):
-            raise ValueError("Invalid API response")
 
-        if isinstance(data.get("data"), dict):
+            raise ValueError(
+                "Invalid API response"
+            )
+
+        if isinstance(
+            data.get("data"),
+            dict
+        ):
+
             data = data["data"]
 
-        email_address = data.get("email")
+        email_address = data.get(
+            "email"
+        )
 
-        inbox_uuid = data.get("uuid")
+        inbox_uuid = data.get(
+            "uuid"
+        )
 
         if not email_address or not inbox_uuid:
-            raise ValueError("Missing email or UUID")
+
+            raise ValueError(
+                "Missing email or UUID"
+            )
 
         inbox = {
 
@@ -1018,39 +1268,59 @@ async def create_email(
 
         }
 
-        active_inboxes[str(inbox_uuid)] = inbox
+        active_inboxes[
+            str(inbox_uuid)
+        ] = inbox
 
-        # Full email visible only to owner
+        # Private full email
 
         await interaction.followup.send(
+
             f"✅ Your temporary email:\n"
             f"```{email_address}```",
+
             ephemeral=True
+
         )
 
         # Public masked notification
 
         embed = discord.Embed(
+
             title="📩 New Email Created",
+
             color=discord.Color.blue()
+
         )
 
         embed.add_field(
+
             name="👤 Owner",
+
             value=interaction.user.mention,
+
             inline=False
+
         )
 
         embed.add_field(
+
             name="📧 Protected Email",
+
             value=f"`{mask_email(email_address)}`",
+
             inline=False
+
         )
 
         embed.add_field(
+
             name="📡 Status",
+
             value="🟢 Waiting for emails",
+
             inline=False
+
         )
 
         add_profile(
@@ -1059,15 +1329,21 @@ async def create_email(
         )
 
         view = EmailView(
+
             owner_id=interaction.user.id,
+
             email=email_address
+
         )
 
         if interaction.channel:
 
             await interaction.channel.send(
+
                 embed=embed,
+
                 view=view
+
             )
 
         logger.info(
@@ -1077,24 +1353,136 @@ async def create_email(
     except Exception as error:
 
         logger.error(
+
             "Create failed: %s",
+
             type(error).__name__
+
         )
 
         try:
 
             await interaction.followup.send(
-                "❌ Could not complete email creation. "
+
+                "❌ Could not complete email creation.\n"
                 "Check Railway logs.",
+
                 ephemeral=True
+
             )
 
         except discord.HTTPException:
+
             pass
 
 
 # ==========================================
-# CHECK SINGLE INBOX
+# NORMALIZE API RESPONSE
+# ==========================================
+
+def normalize_messages(
+    data,
+    depth=0
+):
+
+    if depth > 6:
+
+        return None
+
+    if isinstance(data, list):
+
+        return data
+
+    if isinstance(data, dict):
+
+        for key in (
+
+            "emails",
+
+            "messages",
+
+            "data",
+
+            "items",
+
+            "results"
+
+        ):
+
+            value = data.get(key)
+
+            if isinstance(value, list):
+
+                return value
+
+            if isinstance(value, dict):
+
+                result = normalize_messages(
+
+                    value,
+
+                    depth + 1
+
+                )
+
+                if result is not None:
+
+                    return result
+
+    return None
+
+
+def normalize_email(data):
+
+    if not isinstance(data, dict):
+
+        return None
+
+    message = dict(data)
+
+    for _ in range(6):
+
+        nested_key = None
+
+        for key in (
+
+            "data",
+
+            "email",
+
+            "message"
+
+        ):
+
+            if isinstance(
+
+                message.get(key),
+
+                dict
+
+            ):
+
+                nested_key = key
+
+                break
+
+        if nested_key is None:
+
+            break
+
+        nested = message.pop(
+            nested_key
+        )
+
+        message.update(
+            nested
+        )
+
+    return message
+
+
+# ==========================================
+# CHECK INDIVIDUAL INBOX
 # ==========================================
 
 async def check_single_inbox(
@@ -1105,13 +1493,19 @@ async def check_single_inbox(
     try:
 
         safe_uuid = quote(
+
             str(inbox_uuid),
+
             safe=""
+
         )
 
         response = await api_request(
+
             "GET",
+
             f"/api/email-box/{safe_uuid}/emails"
+
         )
 
         messages = normalize_messages(
@@ -1121,7 +1515,9 @@ async def check_single_inbox(
         if messages is None:
 
             logger.warning(
+
                 "Unexpected inbox response"
+
             )
 
             return
@@ -1129,35 +1525,50 @@ async def check_single_inbox(
         for mail in messages:
 
             if not isinstance(mail, dict):
+
                 continue
 
             mail_uuid = (
+
                 mail.get("uuid")
+
                 or mail.get("id")
+
                 or mail.get("email_uuid")
+
             )
 
             if not mail_uuid:
+
                 continue
 
-            mail_uuid = str(mail_uuid)
+            mail_uuid = str(
+                mail_uuid
+            )
 
             if mail_uuid in inbox["seen"]:
+
                 continue
 
             try:
 
                 safe_mail_uuid = quote(
+
                     mail_uuid,
+
                     safe=""
+
                 )
 
-                # Fetch complete email
+                # Fetch full email
 
                 response = await api_request(
+
                     "GET",
+
                     f"/api/email-box/{safe_uuid}/"
                     f"email/{safe_mail_uuid}"
+
                 )
 
                 message = normalize_email(
@@ -1165,22 +1576,29 @@ async def check_single_inbox(
                 )
 
                 if message is None:
+
                     continue
 
                 message = {
+
                     **mail,
+
                     **message
+
                 }
 
-                # Extract message content
+                # Extract content
 
                 text = extract_text(
                     message
                 )
 
                 otp = extract_otp(
+
                     message,
+
                     text
+
                 )
 
                 links = extract_https_links(
@@ -1188,35 +1606,51 @@ async def check_single_inbox(
                 )
 
                 subject = str(
-                    message.get("subject") or ""
+
+                    message.get("subject")
+
+                    or ""
+
                 )
 
                 sender = format_sender(
+
                     message.get("from")
+
                     or message.get("sender")
+
                 )
 
                 logger.info(
+
                     "Email received | OTP: %s | "
                     "Links: %s | Text: %s",
+
                     bool(otp),
+
                     len(links),
+
                     bool(text)
+
                 )
 
-                # Find Discord channel
+                # Get Discord channel
 
                 channel = bot.get_channel(
+
                     inbox["channel_id"]
+
                 )
 
                 if channel is None:
 
                     channel = await bot.fetch_channel(
+
                         inbox["channel_id"]
+
                     )
 
-                # Select notification title
+                # Choose notification title
 
                 if otp and links:
 
@@ -1243,18 +1677,25 @@ async def check_single_inbox(
                     color = discord.Color.orange()
 
                 embed = discord.Embed(
+
                     title=title,
+
                     color=color
+
                 )
 
                 # Public masked email
 
                 embed.add_field(
+
                     name="📧 Protected Email",
+
                     value=(
                         f"`{mask_email(inbox['email'])}`"
                     ),
+
                     inline=False
+
                 )
 
                 # Public masked OTP
@@ -1262,56 +1703,82 @@ async def check_single_inbox(
                 if otp:
 
                     embed.add_field(
+
                         name="🔐 Protected OTP",
+
                         value=f"`{mask_otp(otp)}`",
+
                         inline=False
+
                     )
 
-                # Link count
+                # Show link count publicly
 
                 if links:
 
                     verification_count = sum(
-                        is_verification_link(url)
-                        for url in links
+
+                        is_verification_link(link)
+
+                        for link in links
+
                     )
 
                     embed.add_field(
+
                         name="🔗 Links Detected",
+
                         value=(
+
                             f"{len(links)} HTTPS link(s)\n"
+
                             f"{verification_count} possible "
                             "verification link(s)"
+
                         ),
+
                         inline=False
+
                     )
 
-                # Message available
+                # Message status
 
                 embed.add_field(
+
                     name="📝 Message",
-                    value=(
-                        "Press **Show Text** to view "
-                        "From, To, Subject, Message "
-                        "and all detected links."
-                    ),
-                    inline=False
-                )
 
-                # Owner
+                    value=(
+
+                        "Press **Show Text** to view "
+                        "the complete email and links."
+
+                    ),
+
+                    inline=False
+
+                )
 
                 embed.add_field(
+
                     name="👤 Owner",
+
                     value=f"<@{inbox['user_id']}>",
+
                     inline=False
+
                 )
+
+                # User profile photo
 
                 add_profile(
+
                     embed,
+
                     inbox
+
                 )
 
-                # Buttons
+                # Owner-only buttons
 
                 view = EmailView(
 
@@ -1331,48 +1798,66 @@ async def check_single_inbox(
 
                 )
 
-                # Send Discord message
+                # Send notification
 
                 await channel.send(
+
                     embed=embed,
-                    view=view
+
+                    view=view,
+
+                    allowed_mentions=discord.AllowedMentions.none()
+
                 )
 
-                # Mark seen only after successful delivery
+                # Mark seen after successful delivery
 
                 inbox["seen"].add(
                     mail_uuid
                 )
 
                 logger.info(
+
                     "Discord notification sent"
+
                 )
 
             except Exception as error:
 
                 logger.error(
+
                     "Message processing failed: %s",
+
                     type(error).__name__
+
                 )
 
     except aiohttp.ClientResponseError as error:
 
         logger.warning(
+
             "Inbox API HTTP error: %s",
+
             error.status
+
         )
 
     except asyncio.TimeoutError:
 
         logger.warning(
-            "Inbox API timeout"
+
+            "Inbox API request timed out"
+
         )
 
     except Exception as error:
 
         logger.error(
+
             "Inbox check failed: %s",
+
             type(error).__name__
+
         )
 
 
@@ -1380,33 +1865,46 @@ async def check_single_inbox(
 # AUTOMATIC INBOX MONITORING
 # ==========================================
 
-@tasks.loop(seconds=CHECK_INTERVAL)
+@tasks.loop(
+    seconds=CHECK_INTERVAL
+)
 async def check_inboxes():
 
     if not active_inboxes:
+
         return
 
     semaphore = asyncio.Semaphore(
         MAX_CONCURRENT
     )
 
-    async def limited_check(uuid, inbox):
+    async def limited_check(
+        uuid,
+        inbox
+    ):
 
         async with semaphore:
 
             await check_single_inbox(
+
                 uuid,
+
                 inbox
+
             )
 
     await asyncio.gather(
 
         *[
+
             limited_check(uuid, inbox)
 
             for uuid, inbox
 
-            in list(active_inboxes.items())
+            in list(
+                active_inboxes.items()
+            )
+
         ],
 
         return_exceptions=True
@@ -1425,15 +1923,18 @@ async def before_check():
 
 
 # ==========================================
-# BOT READY
+# BOT READY EVENT
 # ==========================================
 
 @bot.event
 async def on_ready():
 
     logger.info(
+
         "Logged in as %s",
+
         bot.user
+
     )
 
     logger.info(
@@ -1466,8 +1967,10 @@ if __name__ == "__main__":
     if not TOKEN:
 
         raise RuntimeError(
+
             "DISCORD_TOKEN missing "
             "in Railway Variables"
+
         )
 
     bot.run(TOKEN)
