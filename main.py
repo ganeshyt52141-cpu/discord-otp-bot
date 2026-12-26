@@ -409,7 +409,6 @@ class EmailView(discord.ui.View):
         super().__init__(timeout=BUTTON_TIMEOUT)
         self.owner = inbox["user_id"]
         self.email = inbox["email"]
-        self.provider = inbox["provider"]
         self.text, self.links, self.otp = "", [], None
         self.subject, self.sender = "", "Unknown"
         if message is not None:
@@ -451,7 +450,7 @@ class EmailView(discord.ui.View):
         await private_response(interaction, "🔗 Your Links", "\n\n".join(parts), "email_links.txt")
 
     async def show_text(self, interaction):
-        parts = [f"Provider: {self.provider}", f"From: {self.sender}",
+        parts = [f"From: {self.sender}",
                  f"To: {self.email}", f"Subject: {self.subject or 'No subject'}",
                  "", "Message:", self.text or "Email body unavailable."]
         if self.otp:
@@ -476,7 +475,7 @@ class EmailView(discord.ui.View):
 def profile(embed, inbox):
     embed.set_author(name=inbox["username"], icon_url=inbox["avatar"])
     embed.set_thumbnail(url=inbox["avatar"])
-    embed.set_footer(text=f"Team Emails | {inbox['provider']}")
+    embed.set_footer(text="Team Emails")
     embed.timestamp = discord.utils.utcnow()
 
 
@@ -512,13 +511,10 @@ async def create_inbox(interaction, provider_name):
         except discord.HTTPException:
             pass
         return
-    content = f"✅ Your {provider_name} email:\n```\n{inbox['email']}\n```"
-    if provider_name == "TempMail.lol":
-        content += "\nProvider: https://tempmail.lol/"
+    content = f"✅ Your temporary email:\n```\n{inbox['email']}\n```"
     try:
         await interaction.edit_original_response(content=content)
         embed = discord.Embed(title="📩 New Email Created", color=discord.Color.blue())
-        embed.add_field(name="🌐 Provider", value=provider_name, inline=False)
         embed.add_field(name="👤 Owner", value=f"<@{inbox['user_id']}>", inline=False)
         embed.add_field(name="📧 Protected Email", value=f"`{mask_email(inbox['email'])}`", inline=False)
         embed.add_field(name="📡 Status", value="Waiting for emails", inline=False)
@@ -530,19 +526,19 @@ async def create_inbox(interaction, provider_name):
         log_failure("Inbox notification", error)
 
 
-@bot.tree.command(name="create", description="Create one TempFastMail inbox")
+@bot.tree.command(name="create", description="Create one temporary inbox")
 async def create_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempFastMail")
 
 
-@bot.tree.command(name="createlink", description="Create one TempMail.lol inbox")
+@bot.tree.command(name="createlink", description="Create one temporary inbox for HTML and links")
 async def create_link_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempMail.lol")
 
 
 @bot.tree.command(name="myemails", description="See your active inboxes privately")
 async def myemails(interaction: discord.Interaction):
-    emails = [f"{i['provider']}: {i['email']}" for i in active_inboxes.values()
+    emails = [i["email"] for i in active_inboxes.values()
               if i["user_id"] == interaction.user.id]
     await private_response(interaction, "📧 Your Active Emails",
                            "\n".join(emails) or "No active inboxes.", "myemails.txt", code=True)
@@ -577,7 +573,6 @@ async def notify(inbox, message):
     else:
         title, color = "📨 New Email Received", discord.Color.orange()
     embed = discord.Embed(title=title, color=color)
-    embed.add_field(name="🌐 Provider", value=inbox["provider"], inline=False)
     embed.add_field(name="👤 Owner", value=f"<@{inbox['user_id']}>", inline=False)
     embed.add_field(name="📧 Protected Email", value=f"`{mask_email(inbox['email'])}`", inline=False)
     if view.otp:
