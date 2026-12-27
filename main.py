@@ -20,7 +20,7 @@ TEMPMAIL_API_KEY = os.getenv("TEMPMAIL_API_KEY")
 TEMPFAST_API = "https://tempfastmail.com"
 TEMPMAIL_API = "https://api.tempmail.lol/v3"
 CHECK_INTERVAL = 10
-BUTTON_TIMEOUT = 3600
+BUTTON_TIMEOUT = None
 REQUEST_TIMEOUT = 25
 MAX_INBOXES_PER_USER = 5
 
@@ -387,11 +387,11 @@ def log_failure(stage, error):
 
 
 async def private_response(interaction, title, content, filename="message.txt", code=False):
-    content = str(content or "No content available.")
+    content = str(content or ("æ²’æœ‰å¯é¡¯ç¤ºçš„å…§å®¹ã€‚" if any("\u4e00" <= c <= "\u9fff" for c in title) else "No content available."))
     if len(content) > 1700:
         file = discord.File(io.BytesIO(content.encode()), filename=filename)
         await interaction.response.send_message(
-            f"**{title}**\nFull content attached.",
+            f"**{title}**\n" + ("å®Œæ•´å…§å®¹å·²é™„åŠ ã€‚" if any("\u4e00" <= c <= "\u9fff" for c in title) else "Full content attached."),
             file=file, ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none()
         )
@@ -416,13 +416,13 @@ class EmailView(discord.ui.View):
             self.subject = str(message.get("subject") or "")
             self.sender = format_sender(message.get("from") or message.get("sender"))
             self.otp = extract_otp(self.subject, self.text)
-        self.add_button("Show Email", "📧", discord.ButtonStyle.primary, self.show_email)
+        self.add_button("Show Email", "ðŸ“§", discord.ButtonStyle.primary, self.show_email)
         if self.otp:
-            self.add_button("Show OTP", "🔐", discord.ButtonStyle.success, self.show_otp)
+            self.add_button("Show OTP", "ðŸ”", discord.ButtonStyle.success, self.show_otp)
         if self.links:
-            self.add_button("Show Links", "🔗", discord.ButtonStyle.secondary, self.show_links)
+            self.add_button("Show Links", "ðŸ”—", discord.ButtonStyle.secondary, self.show_links)
         if message is not None:
-            self.add_button("Show Text", "📝", discord.ButtonStyle.secondary, self.show_text)
+            self.add_button("Show Text", "ðŸ“", discord.ButtonStyle.secondary, self.show_text)
 
     def add_button(self, label, emoji, style, callback):
         button = discord.ui.Button(label=label, emoji=emoji, style=style)
@@ -432,22 +432,22 @@ class EmailView(discord.ui.View):
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner:
             await interaction.response.send_message(
-                "🔒 Only the inbox owner can view this.", ephemeral=True)
+                "ðŸ”’ Only the inbox owner can view this.", ephemeral=True)
             return False
         return True
 
     async def show_email(self, interaction):
-        await private_response(interaction, "📧 Your Email", self.email, "email.txt", code=True)
+        await private_response(interaction, "ðŸ“§ Your Email", self.email, "email.txt", code=True)
 
     async def show_otp(self, interaction):
-        await private_response(interaction, "🔐 Your OTP", self.otp, "otp.txt", code=True)
+        await private_response(interaction, "ðŸ” Your OTP", self.otp, "otp.txt", code=True)
 
     async def show_links(self, interaction):
         parts = []
         for index, url in enumerate(self.links, 1):
             label = "Possible verification link" if is_verification_link(url) else "HTTPS link"
-            parts.append(f"Link {index} — {label}\n<{url}>")
-        await private_response(interaction, "🔗 Your Links", "\n\n".join(parts), "email_links.txt")
+            parts.append(f"Link {index} â€” {label}\n<{url}>")
+        await private_response(interaction, "ðŸ”— Your Links", "\n\n".join(parts), "email_links.txt")
 
     async def show_text(self, interaction):
         parts = [f"From: {self.sender}",
@@ -461,7 +461,7 @@ class EmailView(discord.ui.View):
                 parts.extend([f"Link {index}:", f"<{url}>"])
         if not self.text and not self.links:
             parts.extend(["", "Provider returned no detectable body or links."])
-        await private_response(interaction, "📝 Your Private Email", "\n".join(parts), "email_message.txt")
+        await private_response(interaction, "ðŸ“ Your Private Email", "\n".join(parts), "email_message.txt")
 
     async def on_error(self, interaction, error, item):
         log_failure("Button", error)
@@ -470,6 +470,94 @@ class EmailView(discord.ui.View):
                 await interaction.response.send_message("Please try again.", ephemeral=True)
             except discord.HTTPException:
                 pass
+
+
+
+class ChineseEmailView(EmailView):
+    def __init__(self, inbox, message=None):
+        super().__init__(inbox, message)
+        self.clear_items()
+        self.add_button("é¡¯ç¤ºé›»å­éƒµä»¶", "ðŸ“§", discord.ButtonStyle.primary, self.show_email)
+        if self.otp:
+            self.add_button("é¡¯ç¤ºé©—è­‰ç¢¼", "ðŸ”", discord.ButtonStyle.success, self.show_otp)
+        if self.links:
+            self.add_button("é¡¯ç¤ºé€£çµ", "ðŸ”—", discord.ButtonStyle.secondary, self.show_links)
+        if message is not None:
+            self.add_button("é¡¯ç¤ºéƒµä»¶å…§å®¹", "ðŸ“", discord.ButtonStyle.secondary, self.show_text)
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner:
+            await interaction.response.send_message("ðŸ”’ åªæœ‰ä¿¡ç®±æ“æœ‰è€…å¯ä»¥æŸ¥çœ‹ã€‚", ephemeral=True)
+            return False
+        return True
+
+    async def show_email(self, interaction):
+        await private_response(interaction, "ðŸ“§ æ‚¨çš„é›»å­éƒµä»¶åœ°å€", self.email, "é›»å­éƒµä»¶.txt", code=True)
+
+    async def show_otp(self, interaction):
+        await private_response(interaction, "ðŸ” æ‚¨çš„é©—è­‰ç¢¼", self.otp, "é©—è­‰ç¢¼.txt", code=True)
+
+    async def show_links(self, interaction):
+        lines = []
+        for i, url in enumerate(self.links, 1):
+            kind = "å¯èƒ½çš„é©—è­‰é€£çµ" if is_verification_link(url) else "å®‰å…¨é€£çµ"
+            lines.append(f"é€£çµ {i} â€” {kind}\n<{url}>")
+        await private_response(interaction, "ðŸ”— æ‚¨çš„é€£çµ", "\n\n".join(lines), "é€£çµ.txt")
+
+    async def show_text(self, interaction):
+        lines = [f"å¯„ä»¶è€…ï¼š{self.sender}", f"æ”¶ä»¶è€…ï¼š{self.email}",
+                 f"ä¸»æ—¨ï¼š{self.subject or 'ç„¡ä¸»æ—¨'}", "",
+                 "éƒµä»¶å…§å®¹ï¼š", self.text or "ç„¡æ³•å–å¾—éƒµä»¶å…§å®¹ã€‚"]
+        if self.otp:
+            lines += ["", f"é©—è­‰ç¢¼ï¼š{self.otp}"]
+        if self.links:
+            lines += ["", "é©—è­‰é€£çµï¼š"]
+            for i, url in enumerate(self.links, 1):
+                lines += [f"é€£çµ {i}ï¼š", f"<{url}>"]
+        await private_response(interaction, "ðŸ“ æ‚¨çš„ç§äººéƒµä»¶", "\n".join(lines), "éƒµä»¶å…§å®¹.txt")
+
+    async def on_error(self, interaction, error, item):
+        log_failure("Chinese button", error)
+        if not interaction.response.is_done():
+            await interaction.response.send_message("æ“ä½œå¤±æ•—ï¼Œè«‹ç¨å¾Œå†è©¦ã€‚", ephemeral=True)
+
+
+async def create_chinese_inbox(interaction):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        async with create_lock:
+            count = sum(i["user_id"] == interaction.user.id for i in active_inboxes.values())
+            if count >= MAX_INBOXES_PER_USER:
+                await interaction.edit_original_response(content="ä¿¡ç®±æ•¸é‡å·²é”ä¸Šé™ï¼Œè«‹å…ˆé—œé–‰ç¾æœ‰ä¿¡ç®±ã€‚")
+                return
+            inbox = await PROVIDERS["TempFastMail"].create()
+            inbox.update(user_id=interaction.user.id,
+                         channel_id=interaction.channel_id,
+                         username=interaction.user.display_name,
+                         avatar=str(interaction.user.display_avatar.url),
+                         seen=set(), pending={}, closed=False, expired=False,
+                         language="zh-TW")
+            active_inboxes[("TempFastMail", inbox["uuid"])] = inbox
+    except Exception as error:
+        log_failure("Create localized inbox", error)
+        await interaction.edit_original_response(content="âŒ å»ºç«‹ä¿¡ç®±å¤±æ•—ï¼Œè«‹ç¨å¾Œå†è©¦ã€‚")
+        return
+    await interaction.edit_original_response(
+        content=f"âœ… å·²å»ºç«‹è‡¨æ™‚é›»å­éƒµä»¶åœ°å€ï¼š\n```\n{inbox['email']}\n```")
+    embed = discord.Embed(title="ðŸ“© å·²å»ºç«‹æ–°ä¿¡ç®±", color=discord.Color.blue())
+    embed.add_field(name="ðŸ‘¤ æ“æœ‰è€…", value=f"<@{inbox['user_id']}>", inline=False)
+    embed.add_field(name="ðŸ“§ å—ä¿è­·çš„é›»å­éƒµä»¶åœ°å€",
+                    value=f"`{mask_email(inbox['email'])}`", inline=False)
+    embed.add_field(name="ðŸ“¡ ç‹€æ…‹", value="æ­£åœ¨ç­‰å¾…æ–°éƒµä»¶", inline=False)
+    embed.set_author(name=inbox["username"], icon_url=inbox["avatar"])
+    embed.set_thumbnail(url=inbox["avatar"])
+    embed.set_footer(text="è‡¨æ™‚é›»å­éƒµä»¶")
+    embed.timestamp = discord.utils.utcnow()
+    try:
+        channel = await get_channel(inbox["channel_id"])
+        await channel.send(embed=embed, view=ChineseEmailView(inbox))
+    except Exception as error:
+        log_failure("Localized notification", error)
 
 
 def profile(embed, inbox):
@@ -507,17 +595,17 @@ async def create_inbox(interaction, provider_name):
         log_failure(f"Create {provider_name}", error)
         reason = str(error) if isinstance(error, ProviderError) else "Check Railway logs."
         try:
-            await interaction.edit_original_response(content=f"❌ {provider_name}: {reason}")
+            await interaction.edit_original_response(content=f"âŒ {provider_name}: {reason}")
         except discord.HTTPException:
             pass
         return
-    content = f"✅ Your temporary email:\n```\n{inbox['email']}\n```"
+    content = f"âœ… Your temporary email:\n```\n{inbox['email']}\n```"
     try:
         await interaction.edit_original_response(content=content)
-        embed = discord.Embed(title="📩 New Email Created", color=discord.Color.blue())
-        embed.add_field(name="👤 Owner", value=f"<@{inbox['user_id']}>", inline=False)
-        embed.add_field(name="📧 Protected Email", value=f"`{mask_email(inbox['email'])}`", inline=False)
-        embed.add_field(name="📡 Status", value="Waiting for emails", inline=False)
+        embed = discord.Embed(title="ðŸ“© New Email Created", color=discord.Color.blue())
+        embed.add_field(name="ðŸ‘¤ Owner", value=f"<@{inbox['user_id']}>", inline=False)
+        embed.add_field(name="ðŸ“§ Protected Email", value=f"`{mask_email(inbox['email'])}`", inline=False)
+        embed.add_field(name="ðŸ“¡ Status", value="Waiting for emails", inline=False)
         profile(embed, inbox)
         channel = await get_channel(inbox["channel_id"])
         await channel.send(embed=embed, view=EmailView(inbox))
@@ -536,11 +624,16 @@ async def create_link_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempMail.lol")
 
 
+@bot.tree.command(name="å»ºç«‹ä¿¡ç®±", description="å»ºç«‹è‡¨æ™‚é›»å­éƒµä»¶ä¿¡ç®±")
+async def create_traditional_chinese_email(interaction: discord.Interaction):
+    await create_chinese_inbox(interaction)
+
+
 @bot.tree.command(name="myemails", description="See your active inboxes privately")
 async def myemails(interaction: discord.Interaction):
     emails = [i["email"] for i in active_inboxes.values()
               if i["user_id"] == interaction.user.id]
-    await private_response(interaction, "📧 Your Active Emails",
+    await private_response(interaction, "ðŸ“§ Your Active Emails",
                            "\n".join(emails) or "No active inboxes.", "myemails.txt", code=True)
 
 
@@ -553,35 +646,69 @@ async def close_inboxes(interaction: discord.Interaction):
             active_inboxes.pop(key, None)
             removed += 1
     await interaction.response.send_message(
-        f"✅ Stopped monitoring {removed} inbox(es).", ephemeral=True)
+        f"âœ… Stopped monitoring {removed} inbox(es).", ephemeral=True)
 
 
 @bot.tree.command(name="ping", description="Check bot connection")
 async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(
-        f"🏓 Gateway latency: {bot.latency * 1000:.0f} ms", ephemeral=True)
+        f"ðŸ“ Gateway latency: {bot.latency * 1000:.0f} ms", ephemeral=True)
 
 
-async def notify(inbox, message):
-    view = EmailView(inbox, message)
+
+async def notify_chinese(inbox, message):
+    view = ChineseEmailView(inbox, message)
     if view.otp and view.links:
-        title, color = "🔐 OTP & Links Received", discord.Color.green()
+        title = "ðŸ” æ”¶åˆ°é©—è­‰ç¢¼èˆ‡é€£çµ"
     elif view.otp:
-        title, color = "🔐 New OTP Received", discord.Color.green()
+        title = "ðŸ” æ”¶åˆ°æ–°çš„é©—è­‰ç¢¼"
     elif view.links:
-        title, color = "🔗 Email Links Received", discord.Color.blue()
+        title = "ðŸ”— æ”¶åˆ°éƒµä»¶é€£çµ"
     else:
-        title, color = "📨 New Email Received", discord.Color.orange()
-    embed = discord.Embed(title=title, color=color)
-    embed.add_field(name="👤 Owner", value=f"<@{inbox['user_id']}>", inline=False)
-    embed.add_field(name="📧 Protected Email", value=f"`{mask_email(inbox['email'])}`", inline=False)
+        title = "ðŸ“¨ æ”¶åˆ°æ–°éƒµä»¶"
+    embed = discord.Embed(title=title, color=discord.Color.blue())
+    embed.add_field(name="ðŸ‘¤ æ“æœ‰è€…", value=f"<@{inbox['user_id']}>", inline=False)
+    embed.add_field(name="ðŸ“§ å—ä¿è­·çš„é›»å­éƒµä»¶åœ°å€",
+                    value=f"`{mask_email(inbox['email'])}`", inline=False)
     if view.otp:
-        embed.add_field(name="🔐 Protected OTP", value=f"`{mask_otp(view.otp)}`", inline=False)
+        embed.add_field(name="ðŸ” éš±è—çš„é©—è­‰ç¢¼",
+                        value=f"`{mask_otp(view.otp)}`", inline=False)
     if view.links:
         count = sum(is_verification_link(url) for url in view.links)
-        embed.add_field(name="🔗 Links Detected",
+        embed.add_field(name="ðŸ”— åµæ¸¬åˆ°çš„é€£çµ",
+                        value=f"å®‰å…¨é€£çµï¼š{len(view.links)} å€‹\nå¯èƒ½çš„é©—è­‰é€£çµï¼š{count} å€‹",
+                        inline=False)
+    embed.add_field(name="ðŸ“ éƒµä»¶å…§å®¹", value="è«‹æŒ‰ã€Œé¡¯ç¤ºéƒµä»¶å…§å®¹ã€æŸ¥çœ‹ã€‚", inline=False)
+    embed.set_author(name=inbox["username"], icon_url=inbox["avatar"])
+    embed.set_thumbnail(url=inbox["avatar"])
+    embed.set_footer(text="è‡¨æ™‚é›»å­éƒµä»¶")
+    embed.timestamp = discord.utils.utcnow()
+    channel = await get_channel(inbox["channel_id"])
+    if not inbox.get("closed"):
+        await channel.send(embed=embed, view=view)
+
+async def notify(inbox, message):
+    if inbox.get("language") == "zh-TW":
+        return await notify_chinese(inbox, message)
+    view = EmailView(inbox, message)
+    if view.otp and view.links:
+        title, color = "ðŸ” OTP & Links Received", discord.Color.green()
+    elif view.otp:
+        title, color = "ðŸ” New OTP Received", discord.Color.green()
+    elif view.links:
+        title, color = "ðŸ”— Email Links Received", discord.Color.blue()
+    else:
+        title, color = "ðŸ“¨ New Email Received", discord.Color.orange()
+    embed = discord.Embed(title=title, color=color)
+    embed.add_field(name="ðŸ‘¤ Owner", value=f"<@{inbox['user_id']}>", inline=False)
+    embed.add_field(name="ðŸ“§ Protected Email", value=f"`{mask_email(inbox['email'])}`", inline=False)
+    if view.otp:
+        embed.add_field(name="ðŸ” Protected OTP", value=f"`{mask_otp(view.otp)}`", inline=False)
+    if view.links:
+        count = sum(is_verification_link(url) for url in view.links)
+        embed.add_field(name="ðŸ”— Links Detected",
                         value=f"{len(view.links)} HTTPS link(s)\n{count} possible verification link(s)", inline=False)
-    embed.add_field(name="📝 Message", value="Press Show Text to read your email.", inline=False)
+    embed.add_field(name="ðŸ“ Message", value="Press Show Text to read your email.", inline=False)
     profile(embed, inbox)
     channel = await get_channel(inbox["channel_id"])
     if inbox.get("closed"):
