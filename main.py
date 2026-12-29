@@ -17,6 +17,7 @@ from discord.ext import commands, tasks
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 TEMPMAIL_API_KEY = os.getenv("TEMPMAIL_API_KEY")
+SIGNUP_URL = os.getenv("SIGNUP_URL", "").strip()
 TEMPFAST_API = "https://tempfastmail.com"
 TEMPMAIL_API = "https://api.tempmail.lol/v3"
 CHECK_INTERVAL = 10
@@ -541,37 +542,105 @@ async def create_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempFastMail")
 
 
-@bot.tree.command(name="test_tempfastmail", description="Test TempFastMail inbox delivery for 3 minutes")
+class SignupTestView(discord.ui.View):
+    def __init__(self, owner_id, email):
+        super().__init__(timeout=900)
+        self.owner_id = owner_id
+        self.email = email
+        self.finished = False
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "Only the person who started this test can use these buttons.",
+                ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Show Email", style=discord.ButtonStyle.primary)
+    async def show_email(self, interaction, button):
+        await interaction.response.send_message(
+            f"Use this address on your website: `{self.email}`",
+            ephemeral=True
+        )
+
+    @discord.ui.button(label="Account created", style=discord.ButtonStyle.success)
+    async def created(self, interaction, button):
+        self.finished = True
+        self.stop()
+        await interaction.response.edit_message(content="Account created", view=None)
+
+    @discord.ui.button(label="Failed", style=discord.ButtonStyle.danger)
+    async def failed(self, interaction, button):
+        self.finished = True
+        self.stop()
+        await interaction.response.edit_message(content="Failed", view=None)
+
+
+@bot.tree.command(
+    name="test_tempfastmail",
+    description="Create a private test inbox and monitor verification mail"
+)
 async def test_tempfastmail(interaction: discord.Interaction):
-    inbox = await create_inbox(interaction, "TempFastMail")
-    if not inbox:
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        inbox = await TempFastMail.create()
+        inbox["seen"] = set()
+        inbox["pending"] = {}
+    except Exception as error:
+        log_failure("Signup test inbox", error)
+        await interaction.edit_original_response(content="Inbox setup failed")
         return
 
-    # The existing check_inboxes task fetches mail and sends the normal
-    # owner-only buttons. This command reports whether delivery occurred.
+    view = SignupTestView(interaction.user.id, inbox["email"])
+    instructions = (
+        "Test inbox ready. Use Show Email, then complete signup and "
+        "CAPTCHA in your browser. Press Account created or Failed "
+        "after checking the website result."
+    )
+    if SIGNUP_URL.startswith(("https://", "http://")):
+        instructions += f"\nSignup page: <{SIGNUP_URL}>"
+    await interaction.edit_original_response(content=instructions, view=view)
+
+    # Railway receives the verification email. It cannot inspect the
+    # user's separate PC browser or determine signup success by itself.
     for _ in range(36):
-        if inbox["seen"] or inbox["pending"]:
+        if view.finished:
+            return
+        try:
+            messages = await TempFastMail.fetch(inbox)
+            if messages:
+                for mid, message in messages:
+                    inbox["seen"].add(mid)
+                    text, _ = extract_message(message)
+                    subject = str(message.get("subject") or "")
+                    otp = extract_otp(subject, text)
+                    if otp:
+                        result = f"Verification email received. OTP: `{otp}`"
+                    else:
+                        result = "Verification email received; no OTP detected."
+                    await interaction.followup.send(result, ephemeral=True)
+                return
+        except Exception as error:
+            log_failure("Signup test inbox fetch", error)
             try:
                 await interaction.followup.send(
-                    "✅ TempFastMail received an email. "
-                    "Check the new email notification; Show OTP is visible "
-                    "only to the inbox owner when a code was detected.",
-                    ephemeral=True
+                    "Inbox check failed; check Railway logs.", ephemeral=True
                 )
-            except discord.HTTPException as error:
-                log_failure("Test status", error)
+            except discord.HTTPException:
+                pass
             return
         await asyncio.sleep(5)
 
-    try:
-        await interaction.followup.send(
-            "⏱️ No email arrived in this TempFastMail inbox within 3 minutes. "
-            "The inbox is still active; delayed mail will appear in the "
-            "normal notification.",
-            ephemeral=True
-        )
-    except discord.HTTPException as error:
-        log_failure("Test timeout", error)
+    if not view.finished:
+        try:
+            await interaction.followup.send(
+                "No verification email arrived within 3 minutes.",
+                ephemeral=True
+            )
+        except discord.HTTPException as error:
+            log_failure("Signup test timeout", error)
 
 
 @bot.tree.command(name="createlink", description="Create one temporary inbox for HTML and links")
