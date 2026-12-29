@@ -8,16 +8,21 @@ import hashlib
 import quopri
 import asyncio
 import logging
+import secrets
+import string
 from html.parser import HTMLParser
 from urllib.parse import quote, urlsplit
 
 import aiohttp
 import discord
 from discord.ext import commands, tasks
+from playwright.async_api import async_playwright
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 TEMPMAIL_API_KEY = os.getenv("TEMPMAIL_API_KEY")
-SIGNUP_URL = os.getenv("SIGNUP_URL", "").strip()
+SIGNUP_URL = os.getenv(
+    "SIGNUP_URL", "https://forgegui.com/join/ganeshyt52141"
+).strip()
 TEMPFAST_API = "https://tempfastmail.com"
 TEMPMAIL_API = "https://api.tempmail.lol/v3"
 CHECK_INTERVAL = 10
@@ -33,6 +38,7 @@ logger = logging.getLogger("TeamEmails")
 
 active_inboxes = {}
 create_lock = asyncio.Lock()
+signup_running = set()
 
 
 class MailBot(commands.Bot):
@@ -542,105 +548,102 @@ async def create_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempFastMail")
 
 
-class SignupTestView(discord.ui.View):
-    def __init__(self, owner_id, email):
-        super().__init__(timeout=900)
-        self.owner_id = owner_id
-        self.email = email
-        self.finished = False
+def signup_password():
+    alphabet = string.ascii_letters + string.digits + "!@#$%"
+    return "Aa9!" + "".join(secrets.choice(alphabet) for _ in range(20))
 
-    async def interaction_check(self, interaction):
-        if interaction.user.id != self.owner_id:
-            await interaction.response.send_message(
-                "Only the person who started this test can use these buttons.",
-                ephemeral=True
-            )
-            return False
-        return True
 
-    @discord.ui.button(label="Show Email", style=discord.ButtonStyle.primary)
-    async def show_email(self, interaction, button):
-        await interaction.response.send_message(
-            f"Use this address on your website: `{self.email}`",
-            ephemeral=True
+async def signup_email_code(inbox, timeout=180):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        messages = await TempFastMail.fetch(inbox)
+        for mid, message in messages:
+            inbox["seen"].add(mid)
+            subject = str(message.get("subject") or "")
+            text, _ = extract_message(message)
+            code = extract_otp(subject, text)
+            if not code:
+                # The signup form specifically requests six digits.
+                codes = set(re.findall(r"(?<!\d)\d{6}(?!\d)", subject + " " + text))
+                if len(codes) == 1:
+                    code = codes.pop()
+            if code and re.fullmatch(r"\d{6}", code):
+                return code
+        await asyncio.sleep(5)
+    raise TimeoutError("No six-digit code was received")
+
+
+async def forgegui_account_created(page, otp_field, timeout=45):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        path = urlsplit(page.url).path.rstrip("/")
+        if path not in ("/signup", "/join/ganeshyt52141") and not path.startswith("/join/"):
+            if not await otp_field.is_visible():
+                start_button = page.get_by_role(
+                    "button", name="Start for Free", exact=True
+                )
+                if not await start_button.is_visible():
+                    return True
+        await asyncio.sleep(1)
+    return False
+
+
+async def run_forgegui_signup():
+    inbox = await TempFastMail.create()
+    inbox["seen"] = set()
+    inbox["pending"] = {}
+    name = "User" + secrets.token_hex(5)
+    password = signup_password()
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(
+            headless=True, args=["--no-sandbox"]
         )
-
-    @discord.ui.button(label="Account created", style=discord.ButtonStyle.success)
-    async def created(self, interaction, button):
-        self.finished = True
-        self.stop()
-        await interaction.response.edit_message(content="Account created", view=None)
-
-    @discord.ui.button(label="Failed", style=discord.ButtonStyle.danger)
-    async def failed(self, interaction, button):
-        self.finished = True
-        self.stop()
-        await interaction.response.edit_message(content="Failed", view=None)
+        try:
+            page = await browser.new_page()
+            page.set_default_timeout(30000)
+            await page.goto(SIGNUP_URL, wait_until="domcontentloaded", timeout=60000)
+            start = page.get_by_role("button", name="Start for Free", exact=True)
+            create = page.get_by_role("button", name="Create an Account", exact=True)
+            if not await create.is_visible():
+                await start.click()
+            await create.click()
+            await page.get_by_placeholder("Name", exact=True).fill(name)
+            await page.get_by_placeholder("Email", exact=True).fill(inbox["email"])
+            await page.get_by_placeholder("Password", exact=True).fill(password)
+            await page.get_by_role("button", name="Sign Up", exact=True).click()
+            otp_field = page.get_by_role(
+                "textbox", name="Six-digit verification code"
+            )
+            await otp_field.wait_for(state="visible", timeout=60000)
+            code = await signup_email_code(inbox)
+            await otp_field.fill(code)
+            await page.get_by_role("button", name="Continue", exact=True).click()
+            return await forgegui_account_created(page, otp_field)
+        finally:
+            await browser.close()
 
 
 @bot.tree.command(
     name="test_tempfastmail",
-    description="Create a private test inbox and monitor verification mail"
+    description="Automatically test ForgeGUI signup with TempFastMail"
 )
 async def test_tempfastmail(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
-    try:
-        inbox = await TempFastMail.create()
-        inbox["seen"] = set()
-        inbox["pending"] = {}
-    except Exception as error:
-        log_failure("Signup test inbox", error)
-        await interaction.edit_original_response(content="Inbox setup failed")
+    if interaction.user.id in signup_running:
+        await interaction.edit_original_response(content="Failed")
         return
-
-    view = SignupTestView(interaction.user.id, inbox["email"])
-    instructions = (
-        "Test inbox ready. Use Show Email, then complete signup and "
-        "CAPTCHA in your browser. Press Account created or Failed "
-        "after checking the website result."
-    )
-    if SIGNUP_URL.startswith(("https://", "http://")):
-        instructions += f"\nSignup page: <{SIGNUP_URL}>"
-    await interaction.edit_original_response(content=instructions, view=view)
-
-    # Railway receives the verification email. It cannot inspect the
-    # user's separate PC browser or determine signup success by itself.
-    for _ in range(36):
-        if view.finished:
-            return
-        try:
-            messages = await TempFastMail.fetch(inbox)
-            if messages:
-                for mid, message in messages:
-                    inbox["seen"].add(mid)
-                    text, _ = extract_message(message)
-                    subject = str(message.get("subject") or "")
-                    otp = extract_otp(subject, text)
-                    if otp:
-                        result = f"Verification email received. OTP: `{otp}`"
-                    else:
-                        result = "Verification email received; no OTP detected."
-                    await interaction.followup.send(result, ephemeral=True)
-                return
-        except Exception as error:
-            log_failure("Signup test inbox fetch", error)
-            try:
-                await interaction.followup.send(
-                    "Inbox check failed; check Railway logs.", ephemeral=True
-                )
-            except discord.HTTPException:
-                pass
-            return
-        await asyncio.sleep(5)
-
-    if not view.finished:
-        try:
-            await interaction.followup.send(
-                "No verification email arrived within 3 minutes.",
-                ephemeral=True
-            )
-        except discord.HTTPException as error:
-            log_failure("Signup test timeout", error)
+    signup_running.add(interaction.user.id)
+    try:
+        created = await run_forgegui_signup()
+        await interaction.edit_original_response(
+            content="Account created" if created else "Failed"
+        )
+    except Exception as error:
+        log_failure("ForgeGUI signup test", error)
+        await interaction.edit_original_response(content="Failed")
+    finally:
+        signup_running.discard(interaction.user.id)
 
 
 @bot.tree.command(name="createlink", description="Create one temporary inbox for HTML and links")
