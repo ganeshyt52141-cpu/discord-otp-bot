@@ -16,7 +16,7 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 import discord
 from discord.ext import commands, tasks
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 TEMPMAIL_API_KEY = os.getenv("TEMPMAIL_API_KEY")
@@ -589,6 +589,7 @@ async def forgegui_account_created(page, otp_field, timeout=45):
 
 
 async def run_forgegui_signup():
+    logger.info("ForgeGUI signup stage: creating test inbox")
     inbox = await TempFastMail.create()
     inbox["seen"] = set()
     inbox["pending"] = {}
@@ -596,29 +597,44 @@ async def run_forgegui_signup():
     password = signup_password()
 
     async with async_playwright() as playwright:
+        logger.info("ForgeGUI signup stage: launching browser")
         browser = await playwright.chromium.launch(
             headless=True, args=["--no-sandbox"]
         )
         try:
             page = await browser.new_page()
             page.set_default_timeout(30000)
+            logger.info("ForgeGUI signup stage: opening invite link")
             await page.goto(SIGNUP_URL, wait_until="domcontentloaded", timeout=60000)
             start = page.get_by_role("button", name="Start for Free", exact=True)
             create = page.get_by_role("button", name="Create an Account", exact=True)
             if not await create.is_visible():
                 await start.click()
             await create.click()
+            logger.info("ForgeGUI signup stage: filling form")
             await page.get_by_placeholder("Name", exact=True).fill(name)
             await page.get_by_placeholder("Email", exact=True).fill(inbox["email"])
             await page.get_by_placeholder("Password", exact=True).fill(password)
+            logger.info("ForgeGUI signup stage: submitting form")
             await page.get_by_role("button", name="Sign Up", exact=True).click()
             otp_field = page.get_by_role(
                 "textbox", name="Six-digit verification code"
             )
-            await otp_field.wait_for(state="visible", timeout=60000)
+            logger.info("ForgeGUI signup stage: waiting for verification page")
+            try:
+                await otp_field.wait_for(state="visible", timeout=60000)
+            except PlaywrightTimeoutError:
+                logger.warning(
+                    "ForgeGUI verification page did not appear | path: %s",
+                    urlsplit(page.url).path
+                )
+                raise
+            logger.info("ForgeGUI signup stage: waiting for email")
             code = await signup_email_code(inbox)
             await otp_field.fill(code)
+            logger.info("ForgeGUI signup stage: submitting OTP")
             await page.get_by_role("button", name="Continue", exact=True).click()
+            logger.info("ForgeGUI signup stage: verifying authenticated page")
             return await forgegui_account_created(page, otp_field)
         finally:
             await browser.close()
