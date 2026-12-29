@@ -533,11 +533,45 @@ async def create_inbox(interaction, provider_name, language="en"):
         logger.info("Inbox created | Provider: %s", provider_name)
     except Exception as error:
         log_failure("Inbox notification", error)
+    return inbox
 
 
 @bot.tree.command(name="create", description="Create one temporary inbox")
 async def create_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempFastMail")
+
+
+@bot.tree.command(name="test_tempfastmail", description="Test TempFastMail inbox delivery for 3 minutes")
+async def test_tempfastmail(interaction: discord.Interaction):
+    inbox = await create_inbox(interaction, "TempFastMail")
+    if not inbox:
+        return
+
+    # The existing check_inboxes task fetches mail and sends the normal
+    # owner-only buttons. This command reports whether delivery occurred.
+    for _ in range(36):
+        if inbox["seen"] or inbox["pending"]:
+            try:
+                await interaction.followup.send(
+                    "✅ TempFastMail received an email. "
+                    "Check the new email notification; Show OTP is visible "
+                    "only to the inbox owner when a code was detected.",
+                    ephemeral=True
+                )
+            except discord.HTTPException as error:
+                log_failure("Test status", error)
+            return
+        await asyncio.sleep(5)
+
+    try:
+        await interaction.followup.send(
+            "⏱️ No email arrived in this TempFastMail inbox within 3 minutes. "
+            "The inbox is still active; delayed mail will appear in the "
+            "normal notification.",
+            ephemeral=True
+        )
+    except discord.HTTPException as error:
+        log_failure("Test timeout", error)
 
 
 @bot.tree.command(name="createlink", description="Create one temporary inbox for HTML and links")
