@@ -645,7 +645,17 @@ async def run_forgegui_signup():
     description="Automatically test ForgeGUI signup with TempFastMail"
 )
 async def test_tempfastmail(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    age_seconds = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+    logger.info("ForgeGUI command received | interaction age: %.2fs", age_seconds)
+    try:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+    except discord.NotFound:
+        logger.warning(
+            "Discord interaction expired before acknowledgement | "
+            "age at callback: %.2fs | gateway latency: %.2fs",
+            age_seconds, bot.latency
+        )
+        return
     if interaction.user.id in signup_running:
         await interaction.edit_original_response(content="Failed")
         return
