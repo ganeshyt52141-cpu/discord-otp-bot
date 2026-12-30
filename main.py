@@ -8,6 +8,7 @@ import hashlib
 import quopri
 import asyncio
 import logging
+import sqlite3
 from html.parser import HTMLParser
 from urllib.parse import quote, urlsplit
 
@@ -22,7 +23,10 @@ TEMPMAIL_API = "https://api.tempmail.lol/v3"
 CHECK_INTERVAL = 10
 BUTTON_TIMEOUT = None
 REQUEST_TIMEOUT = 25
-MAX_INBOXES_PER_USER = 5
+TRIAL_SECONDS = 10 * 60
+QUICK_MAILS_ID = int(os.getenv("QUICK_MAILS_ID") or 0)
+DATA_DIR = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data")
+ACCESS_DB = os.path.join(DATA_DIR, "access.sqlite3")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,6 +36,63 @@ logger = logging.getLogger("TeamEmails")
 
 active_inboxes = {}
 create_lock = asyncio.Lock()
+
+
+def access_db():
+    # The Railway volume keeps trial and manual access across deployments.
+    os.makedirs(DATA_DIR, exist_ok=True)
+    db = sqlite3.connect(ACCESS_DB, timeout=10)
+    db.execute("""CREATE TABLE IF NOT EXISTS mail_access (
+        guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+        trial_started REAL, access_until REAL, unlimited INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (guild_id, user_id)
+    )""")
+    return db
+
+
+def access_row(guild_id, user_id):
+    with access_db() as db:
+        return db.execute(
+            "SELECT trial_started, access_until, unlimited FROM mail_access WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id)
+        ).fetchone()
+
+
+def access_status(guild_id, user_id, now=None):
+    now = time.time() if now is None else now
+    row = access_row(guild_id, user_id)
+    if row and row[2]:
+        return "unlimited", None
+    if row and row[1] and row[1] > now:
+        return "granted", row[1]
+    if not row or row[0] is None:
+        return "new", None
+    if row[0] + TRIAL_SECONDS > now:
+        return "trial", row[0] + TRIAL_SECONDS
+    return "locked", None
+
+
+def start_trial(guild_id, user_id, now=None):
+    now = time.time() if now is None else now
+    with access_db() as db:
+        db.execute("""INSERT INTO mail_access (guild_id, user_id, trial_started)
+            VALUES (?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET
+            trial_started=COALESCE(mail_access.trial_started, excluded.trial_started)""",
+                   (guild_id, user_id, now))
+
+
+def grant_access(guild_id, user_id, *, until=None, unlimited=False):
+    with access_db() as db:
+        db.execute("""INSERT INTO mail_access (guild_id, user_id, access_until, unlimited)
+            VALUES (?, ?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET
+            access_until=excluded.access_until, unlimited=excluded.unlimited""",
+                   (guild_id, user_id, until, int(unlimited)))
+
+
+def owner_command(interaction):
+    return (interaction.guild is not None and interaction.guild_id == QUICK_MAILS_ID
+            and interaction.guild.owner_id == interaction.user.id)
+
 
 
 class MailBot(commands.Bot):
@@ -500,12 +561,18 @@ async def create_inbox(interaction, provider_name, language="en"):
         return
     try:
         async with create_lock:
-            count = sum(i["user_id"] == interaction.user.id for i in active_inboxes.values())
-            if count >= MAX_INBOXES_PER_USER:
+            if not QUICK_MAILS_ID or interaction.guild_id != QUICK_MAILS_ID:
+                await interaction.edit_original_response(content="Use this command in Quick Mails.")
+                return
+            status = "owner" if owner_command(interaction) else access_status(
+                interaction.guild_id, interaction.user.id)[0]
+            if status == "locked":
                 await interaction.edit_original_response(
-                    content=t("Inbox limit reached. Use /close first.", "\u5df2\u9054\u4fe1\u7bb1\u6578\u91cf\u4e0a\u9650\uff0c\u8acb\u5148\u505c\u6b62\u76e3\u63a7\u73fe\u6709\u4fe1\u7bb1\u3002"))
+                    content="Your 10-minute trial has ended. DM the server owner for access.")
                 return
             inbox = await PROVIDERS[provider_name].create()
+            if status == "new":
+                start_trial(interaction.guild_id, interaction.user.id)
             inbox.update(user_id=interaction.user.id,
                          channel_id=interaction.channel_id,
                          username=interaction.user.display_name,
@@ -548,6 +615,59 @@ async def create_link_email(interaction: discord.Interaction):
 @bot.tree.command(name="\u5efa\u7acb\u4fe1\u7bb1", description="\u5efa\u7acb\u4e00\u500b\u81e8\u6642\u96fb\u5b50\u90f5\u4ef6\u4fe1\u7bb1")
 async def create_chinese_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempFastMail", language="zh-TW")
+
+
+@bot.tree.command(name="access", description="Check your mail command access")
+async def access(interaction: discord.Interaction):
+    if interaction.guild_id != QUICK_MAILS_ID:
+        await interaction.response.send_message("Use this in Quick Mails.", ephemeral=True)
+        return
+    if owner_command(interaction):
+        message = "Server owner access is active."
+    else:
+        status, expires = access_status(interaction.guild_id, interaction.user.id)
+        if status == "new":
+            message = "Your 10-minute trial starts when you create your first inbox."
+        elif status == "unlimited":
+            message = "Manual unlimited access is active."
+        elif status == "locked":
+            message = "Your trial has ended. DM the server owner for access."
+        else:
+            message = f"{status.title()} access: {max(0, int(expires - time.time()))} seconds remaining."
+    await interaction.response.send_message(message, ephemeral=True)
+
+
+@bot.tree.command(name="grantaccess", description="Owner: give mail access for a number of minutes")
+async def grantaccess(interaction: discord.Interaction, member: discord.Member, minutes: int):
+    if not owner_command(interaction):
+        await interaction.response.send_message("Only the server owner can grant access.", ephemeral=True)
+        return
+    if minutes <= 0:
+        await interaction.response.send_message("Minutes must be greater than zero.", ephemeral=True)
+        return
+    grant_access(interaction.guild_id, member.id, until=time.time() + minutes * 60)
+    await interaction.response.send_message(
+        f"Access granted to {member.mention} for {minutes} minute(s).", ephemeral=True)
+
+
+@bot.tree.command(name="grantunlimited", description="Owner: give unlimited mail command access")
+async def grantunlimited(interaction: discord.Interaction, member: discord.Member):
+    if not owner_command(interaction):
+        await interaction.response.send_message("Only the server owner can grant access.", ephemeral=True)
+        return
+    grant_access(interaction.guild_id, member.id, unlimited=True)
+    await interaction.response.send_message(
+        f"Unlimited access granted to {member.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="revokeaccess", description="Owner: remove someone's manual mail access")
+async def revokeaccess(interaction: discord.Interaction, member: discord.Member):
+    if not owner_command(interaction):
+        await interaction.response.send_message("Only the server owner can revoke access.", ephemeral=True)
+        return
+    grant_access(interaction.guild_id, member.id)
+    await interaction.response.send_message(
+        f"Manual access removed for {member.mention}.", ephemeral=True)
 
 
 @bot.tree.command(name="myemails", description="See your active inboxes privately")
