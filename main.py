@@ -588,6 +588,38 @@ async def forgegui_account_created(page, otp_field, timeout=45):
     return False
 
 
+async def click_otp_submit(page, timeout=20):
+    """Submit the filled code using the site's visible verification action."""
+    labels = (
+        "Continue", "Verify", "Verify Code", "Verify Email",
+        "Verify OTP", "Confirm", "Confirm Code", "Submit",
+        "Sign Up", "Complete Sign Up", "Create Account", "Next",
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for label in labels:
+            button = page.get_by_role("button", name=label, exact=True)
+            if await button.count() == 1 and await button.is_visible() and await button.is_enabled():
+                logger.info("ForgeGUI signup stage: submitting OTP with %s", label)
+                await button.click(timeout=10000)
+                return label
+        # The site's wording may include extra words, such as "Verify and
+        # continue". Match only actions that clearly submit verification.
+        button = page.get_by_role(
+            "button",
+            name=re.compile(r"^(?:verify|confirm|continue|submit|complete|finish|sign up|create account|next)(?:\b|$)", re.I)
+        )
+        if await button.count() == 1 and await button.is_visible() and await button.is_enabled():
+            label = (await button.inner_text()).strip()[:80]
+            logger.info("ForgeGUI signup stage: submitting OTP with %s", label)
+            await button.click(timeout=10000)
+            return label
+        await asyncio.sleep(0.5)
+    logger.warning("ForgeGUI verification submit button not found | path: %s",
+                   urlsplit(page.url).path)
+    raise TimeoutError("No visible verification submit button appeared")
+
+
 async def run_forgegui_signup():
     logger.info("ForgeGUI signup stage: creating test inbox")
     inbox = await TempFastMail.create()
@@ -605,9 +637,19 @@ async def run_forgegui_signup():
             page = await browser.new_page()
             page.set_default_timeout(30000)
             logger.info("ForgeGUI signup stage: opening invite link")
-            await page.goto(SIGNUP_URL, wait_until="domcontentloaded", timeout=60000)
+            try:
+                # Modern signup pages can commit their navigation while scripts
+                # keep domcontentloaded pending. Wait for the actual buttons below.
+                await page.goto(SIGNUP_URL, wait_until="commit", timeout=45000)
+            except PlaywrightTimeoutError:
+                logger.warning("ForgeGUI invite navigation timed out | host: %s | path: %s",
+                               urlsplit(page.url).hostname, urlsplit(page.url).path)
+                raise
             start = page.get_by_role("button", name="Start for Free", exact=True)
             create = page.get_by_role("button", name="Create an Account", exact=True)
+            await page.get_by_role(
+                "button", name=re.compile(r"^(Start for Free|Create an Account)$", re.I)
+            ).first.wait_for(state="visible", timeout=30000)
             if not await create.is_visible():
                 await start.click()
             await create.click()
@@ -632,8 +674,7 @@ async def run_forgegui_signup():
             logger.info("ForgeGUI signup stage: waiting for email")
             code = await signup_email_code(inbox)
             await otp_field.fill(code)
-            logger.info("ForgeGUI signup stage: submitting OTP")
-            await page.get_by_role("button", name="Continue", exact=True).click()
+            await click_otp_submit(page)
             logger.info("ForgeGUI signup stage: verifying authenticated page")
             return await forgegui_account_created(page, otp_field)
         finally:
@@ -647,27 +688,40 @@ async def run_forgegui_signup():
 async def test_tempfastmail(interaction: discord.Interaction):
     age_seconds = (discord.utils.utcnow() - interaction.created_at).total_seconds()
     logger.info("ForgeGUI command received | interaction age: %.2fs", age_seconds)
+    acknowledged = False
     try:
         await interaction.response.defer(ephemeral=True, thinking=True)
+        acknowledged = True
     except discord.NotFound:
         logger.warning(
-            "Discord interaction expired before acknowledgement | "
+            "Discord refused acknowledgement; using channel-status fallback | "
             "age at callback: %.2fs | gateway latency: %.2fs",
             age_seconds, bot.latency
         )
-        return
+
+    async def show_status(status):
+        if acknowledged:
+            try:
+                await interaction.edit_original_response(content=status)
+                return
+            except discord.NotFound:
+                logger.warning("Original interaction response unavailable; using channel fallback")
+        try:
+            channel = interaction.channel or await get_channel(interaction.channel_id)
+            await channel.send(status, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as error:
+            log_failure("Signup status delivery", error)
+
     if interaction.user.id in signup_running:
-        await interaction.edit_original_response(content="Failed")
+        await show_status("Failed")
         return
     signup_running.add(interaction.user.id)
     try:
         created = await run_forgegui_signup()
-        await interaction.edit_original_response(
-            content="Account created" if created else "Failed"
-        )
+        await show_status("Account created" if created else "Failed")
     except Exception as error:
         log_failure("ForgeGUI signup test", error)
-        await interaction.edit_original_response(content="Failed")
+        await show_status("Failed")
     finally:
         signup_running.discard(interaction.user.id)
 
