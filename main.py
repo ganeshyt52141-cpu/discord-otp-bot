@@ -1,3 +1,13 @@
+# __ main44.py తెలుగు సూచిక | సంఖ్యలు అసలు ఫైల్‌లోని లైన్లు. Ctrl+Fతో ఉదాహరణకు L0676 వెతకండి.
+# __ 1–71 లైబ్రరీలు, సెట్టింగులు, బాట్ ప్రారంభం
+# __ 72–225 వెబ్ అభ్యర్థనలు, రెండు మెయిల్ సేవలు
+# __ 226–396 మెయిల్ చదవడం, OTP, లింకులు
+# __ 397–550 వ్యక్తిగత సమాధానాలు, బటన్లు, ఇన్‌బాక్స్
+# __ 551–622 పరీక్షకు సహాయపడే ఫంక్షన్లు
+# __ 623–699 బ్రౌజర్ పరీక్ష, OTP, ఫలితం
+# __ 700–804 Discord కమాండ్లు
+# __ 805–887 నోటిఫికేషన్లు, నేపథ్య తనిఖీలు, బాట్ నడపడం
+# __ L0001 | ఫైళ్లతో పని చేయడానికి, టెక్స్ట్ వెతకడానికి, సమయం లెక్కించడానికి అవసరమైన Python మాడ్యూల్స్ ఇక్కడ ఉన్నాయి.
 import os
 import re
 import io
@@ -13,35 +23,43 @@ import string
 from html.parser import HTMLParser
 from urllib.parse import quote, urlsplit
 
+# __ L0016 | aiohttpతో వెబ్ అభ్యర్థనలు పంపుతారు. discordతో బాట్ నడుస్తుంది. Playwrightతో బ్రౌజర్‌ను నియంత్రిస్తారు.
 import aiohttp
 import discord
 from discord.ext import commands, tasks
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
+# __ L0021 | Railwayలో ఉంచిన టోకెన్, మెయిల్ API కీ చదువుతుంది. SIGNUP_URL ఇవ్వకపోతే కింద ఉన్న లింక్ వాడుతుంది.
 TOKEN = os.getenv("DISCORD_TOKEN")
 TEMPMAIL_API_KEY = os.getenv("TEMPMAIL_API_KEY")
 SIGNUP_URL = os.getenv(
     "SIGNUP_URL", "https://forgegui.com/join/ganeshyt52141"
 ).strip()
+# __ L0026 | రెండు మెయిల్ సేవల చిరునామాలు ఇక్కడ ఉన్నాయి.
 TEMPFAST_API = "https://tempfastmail.com"
 TEMPMAIL_API = "https://api.tempmail.lol/v3"
+# __ L0028 | ప్రతి 10 సెకన్లకు ఇన్‌బాక్స్‌లు చూస్తుంది. బటన్లకు గడువు పెట్టలేదు. అభ్యర్థనకు 25 సెకన్లు, ఒక్కరికి 5 ఇన్‌బాక్స్‌లు.
 CHECK_INTERVAL = 10
 BUTTON_TIMEOUT = None
 REQUEST_TIMEOUT = 25
 MAX_INBOXES_PER_USER = 5
 
+# __ L0033 | లాగ్‌లో సమయం, సందేశం స్థాయి, వివరాలు ఏ క్రమంలో కనిపించాలో నిర్ణయిస్తుంది.
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
 logger = logging.getLogger("TeamEmails")
 
+# __ L0039 | ఇన్‌బాక్స్‌లు, నడుస్తున్న పరీక్షలు మెమరీలో ఉంటాయి. రీస్టార్ట్ అయితే ఈ జాబితాలు పోతాయి. లాక్ ఒకేసారి ఒక సృష్టి అభ్యర్థనను అనుమతిస్తుంది.
 active_inboxes = {}
 create_lock = asyncio.Lock()
 signup_running = set()
 
 
+# __ L0044 | MailBot క్లాస్ బాట్ ప్రారంభం నుంచి ముగింపు వరకు అవసరమైన పనులను నిర్వహిస్తుంది.
 class MailBot(commands.Bot):
+    # __ L0045 | వెబ్ సెషన్ తెరిచి, స్లాష్ కమాండ్లను Discordతో సమకాలీకరించి, మెయిల్ తనిఖీలు మొదలుపెడుతుంది.
     async def setup_hook(self):
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
@@ -50,6 +68,7 @@ class MailBot(commands.Bot):
         logger.info("Slash commands synced")
         check_inboxes.start()
 
+    # __ L0053 | బాట్ ఆగేటప్పుడు తనిఖీలు రద్దు చేసి సెషన్ మూసేస్తుంది.
     async def close(self):
         check_inboxes.cancel()
         session = getattr(self, "session", None)
@@ -58,6 +77,7 @@ class MailBot(commands.Bot):
         await super().close()
 
 
+# __ L0061 | బాట్‌కు కమాండ్ గుర్తు, Discord నుంచి అందే సమాచారం, మెన్షన్ నియమాలు ఇక్కడ నిర్ణయిస్తారు.
 bot = MailBot(
     command_prefix="!",
     intents=discord.Intents.default(),
@@ -65,10 +85,12 @@ bot = MailBot(
 )
 
 
+# __ L0068 | మెయిల్ సేవ నుంచి వచ్చే లోపాలను విడిగా గుర్తించడానికి ఈ రకం వాడతారు.
 class ProviderError(Exception):
     pass
 
 
+# __ L0072 | రెండు సేవలకు ఉమ్మడి ఫంక్షన్. అవసరమైతే కీ, JSON డేటా జోడించి అభ్యర్థన పంపుతుంది.
 async def request(method, base, path, *, payload=None, params=None, key=None):
     headers = {"Accept": "application/json"}
     if key:
@@ -77,6 +99,7 @@ async def request(method, base, path, *, payload=None, params=None, key=None):
     if payload is not None:
         kwargs["json"] = payload
     async with bot.session.request(method, base + path, **kwargs) as response:
+        # __ L0080 | విఫలమైనప్పుడు పూర్తి సమాధానాన్ని లాగ్‌లో పెట్టకుండా స్థితి సంఖ్య, అందుబాటులో ఉన్న లోపం కోడ్ తీసుకుంటుంది.
         # Avoid printing response bodies and URLs that may contain inbox secrets.
         if not 200 <= response.status < 300:
             code = ""
@@ -97,6 +120,7 @@ async def request(method, base, path, *, payload=None, params=None, key=None):
             raise ProviderError("Provider returned invalid JSON") from None
 
 
+# __ L0100 | సేవ పంపిన జవాబులో జాబితా నేరుగా ఉన్నా, వేరే ఫీల్డ్ లోపల ఉన్నా వెతుకుతుంది.
 def collection(data):
     if isinstance(data, list):
         return data
@@ -111,6 +135,7 @@ def collection(data):
     return None
 
 
+# __ L0114 | లోపలి డిక్షనరీలోని వివరాలను పై స్థాయికి తీసుకొస్తుంది. గరిష్ఠంగా ఐదు సార్లు చేస్తుంది.
 def unwrap(data):
     if not isinstance(data, dict):
         return {}
@@ -124,15 +149,19 @@ def unwrap(data):
     return result
 
 
+# __ L0127 | పొడవైన చిరునామాలో మొదటి మూడు, చివరి మూడు అక్షరాలు ఉంచి మధ్యలో నక్షత్రాలు పెడుతుంది.
 def mask_email(address):
     return address[:3] + "*" * (len(address) - 6) + address[-3:] if len(address) > 6 else "*" * len(address)
 
 
+# __ L0131 | OTPలో మొదటి, చివరి అంకెలు మాత్రమే బయట కనిపించేలా మిగతావి దాస్తుంది.
 def mask_otp(code):
     return code[0] + "*" * (len(code) - 2) + code[-1] if len(code) > 2 else "*" * len(code)
 
 
+# __ L0135 | మొదటి మెయిల్ సేవకు సంబంధించిన ఫంక్షన్లు ఇక్కడ మొదలవుతాయి.
 class TempFastMail:
+    # __ L0136 | చిరునామా, ఇన్‌బాక్స్ గుర్తింపు సంఖ్య రెండూ వస్తే వాటిని తిరిగి ఇస్తుంది.
     @staticmethod
     async def create():
         data = unwrap(await request("POST", TEMPFAST_API, "/api/email-box"))
@@ -141,6 +170,7 @@ class TempFastMail:
         return {"provider": "TempFastMail", "email": str(data["email"]),
                 "uuid": str(data["uuid"])}
 
+    # __ L0144 | ముందుగా మెయిళ్ల జాబితా తెస్తుంది. ఇప్పటికే చూసినవి, పంపాల్సినవి వదిలి కొత్తవాటి వివరాలు తీసుకుంటుంది.
     @staticmethod
     async def fetch(inbox):
         uid = quote(inbox["uuid"], safe="")
@@ -173,7 +203,9 @@ class TempFastMail:
         return results
 
 
+# __ L0176 | రెండో సేవ TempMail.lol కోసం ప్రత్యేకంగా చిరునామా, టోకెన్, గడువు నిర్వహిస్తుంది.
 class TempMailLOL:
+    # __ L0177 | కీ లేకపోతే లోపం చూపిస్తుంది. గడువు వివరాలు దొరకకపోతే గంటగా అంచనా వేస్తుంది.
     @staticmethod
     async def create():
         if not TEMPMAIL_API_KEY:
@@ -194,6 +226,7 @@ class TempMailLOL:
                 "uuid": str(address), "token": str(token),
                 "expires_at": expires_at}
 
+    # __ L0197 | ఒక అభ్యర్థనలో వచ్చిన మెయిళ్లను చదువుతుంది. మెయిల్ ఐడీ లేకపోతే దాని డేటాతో ఒక గుర్తింపు తయారు చేస్తుంది.
     @staticmethod
     async def fetch(inbox):
         # v3 returns full email content in this response and consumes it.
@@ -220,16 +253,20 @@ class TempMailLOL:
         return results
 
 
+# __ L0223 | సేవ పేరుకు సరిపడే క్లాస్‌ను ఎంచుకునే పట్టిక.
 PROVIDERS = {"TempFastMail": TempFastMail, "TempMail.lol": TempMailLOL}
 
 
+# __ L0226 | HTML మెయిల్ నుంచి చదవగల వాక్యాలు, లింకులు విడిగా తీసే క్లాస్.
 class EmailParser(HTMLParser):
+    # __ L0227 | వాక్యాలు, లింకులు, దాచాల్సిన ట్యాగుల కోసం ఖాళీ జాబితాలు సిద్ధం చేస్తుంది.
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.links = []
         self.hidden = set()
 
+    # __ L0233 | ట్యాగ్ మొదలైనప్పుడు లింకు చిరునామా తీసుకుంటుంది. పేరాల మధ్య కొత్త లైన్ పెడుతుంది.
     def handle_starttag(self, tag, attrs):
         if tag in ("script", "style", "head"):
             self.hidden.add(tag)
@@ -243,20 +280,24 @@ class EmailParser(HTMLParser):
         if tag in ("br", "p", "div", "li", "tr", "section", "h1", "h2", "h3"):
             self.parts.append("\n")
 
+    # __ L0246 | ట్యాగ్ ముగిసినప్పుడు దాచిన భాగం ముగిసిందో చూస్తుంది.
     def handle_endtag(self, tag):
         if tag in self.hidden:
             self.hidden.discard(tag)
         elif not self.hidden and tag in ("p", "div", "li", "tr", "section"):
             self.parts.append("\n")
 
+    # __ L0252 | కనిపించే భాగంలో ఉన్న వాక్యాలను మాత్రమే చేరుస్తుంది.
     def handle_data(self, data):
         if not self.hidden:
             self.parts.append(data)
 
+    # __ L0256 | సేకరించిన భాగాలను కలిపి అదనపు ఖాళీ లైన్లు తగ్గిస్తుంది.
     def get_text(self):
         return re.sub(r"\n{3,}", "\n\n", "".join(self.parts)).strip()
 
 
+# __ L0260 | జాబితాలు, డిక్షనరీల లోపలి టెక్స్ట్ వెతుకుతుంది. ఆరు స్థాయులు దాటితే ఆగుతుంది.
 def strings(value, depth=0):
     if depth > 6:
         return []
@@ -268,6 +309,7 @@ def strings(value, depth=0):
     return []
 
 
+# __ L0271 | quoted-printable పద్ధతిలో వచ్చిన మెయిల్‌ను గుర్తించి చదవగల రూపంలోకి మారుస్తుంది.
 def decode_email_body(value, explicitly_qp=False):
     """Decode MIME quoted-printable before parsing URLs or visible text.
 
@@ -287,6 +329,7 @@ def decode_email_body(value, explicitly_qp=False):
         return decoded.decode("latin-1")
 
 
+# __ L0290 | మెయిల్ ఎన్‌కోడింగ్‌ను హెడ్డర్లలో కూడా వెతుకుతుంది. చివరికి టెక్స్ట్, లింకుల జాబితా ఇస్తుంది.
 def extract_message(message, zh=False):
     encoding = str(message.get("content_transfer_encoding") or
                    message.get("contentTransferEncoding") or
@@ -297,9 +340,11 @@ def extract_message(message, zh=False):
                                      if str(k).lower() == "content-transfer-encoding"), ""))
     explicitly_qp = "quoted-printable" in encoding.lower()
 
+    # __ L0300 | ఒక ఫీల్డ్‌లో ఉన్న ప్రతి టెక్స్ట్ భాగాన్ని విడిగా డీకోడ్ చేస్తుంది.
     def bodies(value):
         return [decode_email_body(part, explicitly_qp) for part in strings(value)]
 
+    # __ L0303 | సాధారణ టెక్స్ట్, HTML వేరు చేస్తుంది. టెక్స్ట్ లేకపోతే HTML నుంచి వాక్యాలు తీసుకుంటుంది.
     plain, markup, candidates = [], [], []
     for key in ("text", "textPlain", "text_plain", "plainText", "bodyText", "body_text", "plain"):
         plain.extend(bodies(message.get(key)))
@@ -350,6 +395,7 @@ def extract_message(message, zh=False):
     return text, links
 
 
+# __ L0353 | సబ్జెక్టు, మెయిల్‌లో కోడ్ సూచించే పదాల దగ్గర అంకెలు వెతుకుతుంది. లింకుల్లోని సంఖ్యలు వదిలేస్తుంది.
 def extract_otp(subject, text):
     content = re.sub(r"https?://\S+", " ", subject + "\n" + text, flags=re.I)
     keywords = r"OTP|verification code|security code|confirmation code|login code|passcode|authentication code|one.time password"
@@ -370,12 +416,14 @@ def extract_otp(subject, text):
     return None
 
 
+# __ L0373 | లింకులో కొన్ని పదాలు ఉంటే వెరిఫికేషన్ లింకు కావచ్చని సూచిస్తుంది. లింకు నమ్మదగినదో పరీక్షించదు.
 def is_verification_link(link):
     return any(word in link.lower() for word in (
         "verify", "verification", "confirm", "activate", "activation", "validate"
     ))
 
 
+# __ L0379 | పంపిన వ్యక్తి పేరు, చిరునామాను ఒకే వాక్యంగా చూపిస్తుంది.
 def format_sender(value, zh=False):
     unknown = "\u672a\u77e5\u5bc4\u4ef6\u8005" if zh else "Unknown"
     if isinstance(value, dict):
@@ -385,6 +433,7 @@ def format_sender(value, zh=False):
     return str(value or unknown)
 
 
+# __ L0388 | లోపం రకాన్ని బట్టి లాగ్‌లో ఏ వివరాలు చూపించాలో ఎంచుకుంటుంది.
 def log_failure(stage, error):
     if isinstance(error, ProviderError):
         logger.warning("%s: %s", stage, error)
@@ -394,6 +443,7 @@ def log_failure(stage, error):
         logger.warning("%s: %s", stage, type(error).__name__)
 
 
+# __ L0397 | అడిగిన వ్యక్తికే సమాధానం కనిపిస్తుంది. 1700 అక్షరాలు దాటితే టెక్స్ట్ ఫైల్ పంపుతుంది.
 async def private_response(interaction, title, content, filename="message.txt", code=False, zh=False):
     content = str(content or ("\u6c92\u6709\u53ef\u986f\u793a\u7684\u5167\u5bb9\u3002" if zh else "No content available."))
     if len(content) > 1700:
@@ -412,7 +462,9 @@ async def private_response(interaction, title, content, filename="message.txt", 
         )
 
 
+# __ L0415 | Discordలో మెయిల్ కింద కనిపించే బటన్ల నిర్వహణ ఇక్కడ ఉంటుంది.
 class EmailView(discord.ui.View):
+    # __ L0416 | యజమాని, భాష, మెయిల్ వివరాలు తీసుకుంటుంది. కోడ్ లేదా లింకులు ఉన్నప్పుడే వాటి బటన్లు జోడిస్తుంది.
     def __init__(self, inbox, message=None):
         super().__init__(timeout=BUTTON_TIMEOUT)
         self.zh = inbox.get("language") == "zh-TW"
@@ -433,14 +485,17 @@ class EmailView(discord.ui.View):
         if message is not None:
             self.add_button(self.t("Show Text", "\u986f\u793a\u5167\u6587"), "\U0001f4dd", discord.ButtonStyle.secondary, self.show_text)
 
+    # __ L0436 | భాషను బట్టి ఇంగ్లీష్ లేదా సంప్రదాయ చైనీస్ వాక్యం ఎంచుకుంటుంది.
     def t(self, en, zh):
         return zh if self.zh else en
 
+    # __ L0439 | బటన్ నొక్కితే ఏ ఫంక్షన్ నడవాలో కలుపుతుంది.
     def add_button(self, label, emoji, style, callback):
         button = discord.ui.Button(label=label, emoji=emoji, style=style)
         button.callback = callback
         self.add_item(button)
 
+    # __ L0444 | బటన్ నొక్కిన వ్యక్తి ఐడీ ఇన్‌బాక్స్ యజమానితో సరిపోలకపోతే అక్కడే ఆపుతుంది.
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner:
             await interaction.response.send_message(
@@ -448,12 +503,15 @@ class EmailView(discord.ui.View):
             return False
         return True
 
+    # __ L0451 | పూర్తి ఇమెయిల్ చిరునామాను వ్యక్తిగతంగా చూపిస్తుంది.
     async def show_email(self, interaction):
         await private_response(interaction, self.t("\U0001f4e7 Your Email", "\U0001f4e7 \u60a8\u7684\u96fb\u5b50\u90f5\u4ef6"), self.email, self.t("email.txt", "\u96fb\u5b50\u90f5\u4ef6.txt"), code=True, zh=self.zh)
 
+    # __ L0454 | పూర్తి OTPని వ్యక్తిగతంగా చూపిస్తుంది.
     async def show_otp(self, interaction):
         await private_response(interaction, self.t("\U0001f510 Your OTP", "\U0001f510 \u60a8\u7684\u9a57\u8b49\u78bc"), self.otp, self.t("otp.txt", "\u9a57\u8b49\u78bc.txt"), code=True, zh=self.zh)
 
+    # __ L0457 | ప్రతి లింకుకు సంఖ్య, వివరణ జోడించి వ్యక్తిగతంగా పంపుతుంది.
     async def show_links(self, interaction):
         parts = []
         for index, url in enumerate(self.links, 1):
@@ -461,6 +519,7 @@ class EmailView(discord.ui.View):
             parts.append(self.t(f"Link {index}", f"\u9023\u7d50 {index}") + f" \u2014 {label}\n<{url}>")
         await private_response(interaction, self.t("\U0001f517 Your Links", "\U0001f517 \u60a8\u7684\u9023\u7d50"), "\n\n".join(parts), self.t("email_links.txt", "\u90f5\u4ef6\u9023\u7d50.txt"), zh=self.zh)
 
+    # __ L0464 | పంపినవారు, అందుకున్నవారు, విషయం, సందేశం, అందుబాటులో ఉన్న కోడ్, లింకులు కలిపి చూపిస్తుంది.
     async def show_text(self, interaction):
         parts = [self.t("From: ", "\u5bc4\u4ef6\u8005\uff1a") + self.sender,
                  self.t("To: ", "\u6536\u4ef6\u8005\uff1a") + self.email,
@@ -476,6 +535,7 @@ class EmailView(discord.ui.View):
             parts.extend(["", self.t("Provider returned no detectable body or links.", "\u90f5\u4ef6\u670d\u52d9\u672a\u63d0\u4f9b\u53ef\u8b80\u53d6\u7684\u5167\u6587\u6216\u9023\u7d50\u3002")])
         await private_response(interaction, self.t("\U0001f4dd Your Private Email", "\U0001f4dd \u60a8\u7684\u79c1\u4eba\u90f5\u4ef6"), "\n".join(parts), self.t("email_message.txt", "\u90f5\u4ef6\u5167\u6587.txt"), zh=self.zh)
 
+    # __ L0479 | బటన్ పనిచేయకపోతే లోపాన్ని నమోదు చేసి సమాధానం పంపే అవకాశం ఉందో చూస్తుంది.
     async def on_error(self, interaction, error, item):
         log_failure("Button", error)
         if not interaction.response.is_done():
@@ -485,6 +545,7 @@ class EmailView(discord.ui.View):
                 pass
 
 
+# __ L0488 | Discord కార్డుకు ప్రొఫైల్ వివరాలు, సమయం జోడిస్తుంది.
 def profile(embed, inbox):
     embed.set_author(name=inbox["username"], icon_url=inbox["avatar"])
     embed.set_thumbnail(url=inbox["avatar"])
@@ -492,12 +553,15 @@ def profile(embed, inbox):
     embed.timestamp = discord.utils.utcnow()
 
 
+# __ L0495 | ఛానల్ వివరాలు మెమరీలో లేకపోతే Discord నుంచి తెస్తుంది.
 async def get_channel(channel_id):
     return bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
 
 
+# __ L0499 | కొత్త ఇన్‌బాక్స్ అడిగినప్పుడు ముందుగా Discordకు అభ్యర్థన అందిందని చెబుతుంది. తర్వాత పరిమితి తనిఖీ చేస్తుంది.
 async def create_inbox(interaction, provider_name, language="en"):
     zh = language == "zh-TW"
+    # __ L0501 | ఈ కమాండ్ సమాధానానికి భాష ఎంచుకుంటుంది.
     def t(en, chinese):
         return chinese if zh else en
     try:
@@ -543,16 +607,19 @@ async def create_inbox(interaction, provider_name, language="en"):
     return inbox
 
 
+# __ L0546 | /create కమాండ్ మొదటి సేవతో ఇన్‌బాక్స్ తెరుస్తుంది. పూర్తి చిరునామా యజమానికే పంపుతుంది.
 @bot.tree.command(name="create", description="Create one temporary inbox")
 async def create_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempFastMail")
 
 
+# __ L0551 | పాస్‌వర్డ్‌లో మొదటి నాలుగు అక్షరాలు స్థిరంగా ఉంటాయి. మిగతా ఇరవై యాదృచ్ఛికంగా తయారవుతాయి.
 def signup_password():
     alphabet = string.ascii_letters + string.digits + "!@#$%"
     return "Aa9!" + "".join(secrets.choice(alphabet) for _ in range(20))
 
 
+# __ L0556 | పరీక్ష ఇన్‌బాక్స్‌లో ఆరు అంకెల కోడ్ కోసం చూస్తుంది. సాధారణ గడువు 180 సెకన్లు.
 async def signup_email_code(inbox, timeout=180):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -569,10 +636,12 @@ async def signup_email_code(inbox, timeout=180):
                     code = codes.pop()
             if code and re.fullmatch(r"\d{6}", code):
                 return code
+        # __ L0572 | ఇక్కడ ఐదు సెకన్ల విరామం కొత్త మెయిల్ కోసం మళ్లీ చూసే ముందు వస్తుంది.
         await asyncio.sleep(5)
     raise TimeoutError("No six-digit code was received")
 
 
+# __ L0576 | పేజీ చిరునామా, కనిపించే బటన్ల ఆధారంగా ఫలితాన్ని అంచనా వేస్తుంది. ఇది సర్వర్ నుంచి వచ్చిన ఖచ్చితమైన నిర్ధారణ కాదు.
 async def forgegui_account_created(page, otp_field, timeout=45):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -588,6 +657,7 @@ async def forgegui_account_created(page, otp_field, timeout=45):
     return False
 
 
+# __ L0591 | కనిపిస్తూ నొక్కగలిగే బటన్ కోసం పేర్లను వరుసగా తనిఖీ చేస్తుంది. దొరకకపోతే గడువు ముగిసిన లోపం వస్తుంది.
 async def click_otp_submit(page, timeout=20):
     """Submit the filled code using the site's visible verification action."""
     labels = (
@@ -622,81 +692,214 @@ async def click_otp_submit(page, timeout=20):
 
 async def run_forgegui_signup():
     logger.info("ForgeGUI signup stage: creating test inbox")
+
     inbox = await TempFastMail.create()
     inbox["seen"] = set()
     inbox["pending"] = {}
+
     name = "User" + secrets.token_hex(5)
     password = signup_password()
 
     async with async_playwright() as playwright:
         logger.info("ForgeGUI signup stage: launching browser")
+
         browser = await playwright.chromium.launch(
-            headless=True, args=["--no-sandbox"]
+            headless=True,
+            args=["--no-sandbox"]
         )
+
         try:
             page = await browser.new_page()
             page.set_default_timeout(30000)
+
+            # Open invite link
             logger.info("ForgeGUI signup stage: opening invite link")
+
             try:
-                # Modern signup pages can commit their navigation while scripts
-                # keep domcontentloaded pending. Wait for the actual buttons below.
-                await page.goto(SIGNUP_URL, wait_until="commit", timeout=45000)
+                await page.goto(
+                    SIGNUP_URL,
+                    wait_until="commit",
+                    timeout=45000
+                )
             except PlaywrightTimeoutError:
-                logger.warning("ForgeGUI invite navigation timed out | host: %s | path: %s",
-                               urlsplit(page.url).hostname, urlsplit(page.url).path)
+                logger.warning(
+                    "ForgeGUI invite navigation timed out | host: %s | path: %s",
+                    urlsplit(page.url).hostname,
+                    urlsplit(page.url).path
+                )
                 raise
-            start = page.get_by_role("button", name="Start for Free", exact=True)
-            create = page.get_by_role("button", name="Create an Account", exact=True)
+
+            # Detect signup buttons
+            start = page.get_by_role(
+                "button",
+                name="Start for Free",
+                exact=True
+            )
+
+            create = page.get_by_role(
+                "button",
+                name="Create an Account",
+                exact=True
+            )
+
             await page.get_by_role(
-                "button", name=re.compile(r"^(Start for Free|Create an Account)$", re.I)
-            ).first.wait_for(state="visible", timeout=30000)
+                "button",
+                name=re.compile(
+                    r"^(Start for Free|Create an Account)$",
+                    re.I
+                )
+            ).first.wait_for(
+                state="visible",
+                timeout=30000
+            )
+
             if not await create.is_visible():
                 await start.click()
+
             await create.click()
+
+            # Fill signup form
             logger.info("ForgeGUI signup stage: filling form")
-            await page.get_by_placeholder("Name", exact=True).fill(name)
-            await page.get_by_placeholder("Email", exact=True).fill(inbox["email"])
-            await page.get_by_placeholder("Password", exact=True).fill(password)
+
+            await page.get_by_placeholder(
+                "Name", exact=True
+            ).fill(name)
+
+            await page.get_by_placeholder(
+                "Email", exact=True
+            ).fill(inbox["email"])
+
+            await page.get_by_placeholder(
+                "Password", exact=True
+            ).fill(password)
+
+            # Submit signup form
             logger.info("ForgeGUI signup stage: submitting form")
-            await page.get_by_role("button", name="Sign Up", exact=True).click()
+
+            await page.get_by_role(
+                "button",
+                name="Sign Up",
+                exact=True
+            ).click()
+
+            # Wait for OTP field
             otp_field = page.get_by_role(
-                "textbox", name="Six-digit verification code"
+                "textbox",
+                name="Six-digit verification code"
             )
-            logger.info("ForgeGUI signup stage: waiting for verification page")
+
+            logger.info(
+                "ForgeGUI signup stage: waiting for verification page"
+            )
+
             try:
-                await otp_field.wait_for(state="visible", timeout=60000)
+                await otp_field.wait_for(
+                    state="visible",
+                    timeout=60000
+                )
             except PlaywrightTimeoutError:
                 logger.warning(
                     "ForgeGUI verification page did not appear | path: %s",
                     urlsplit(page.url).path
                 )
                 raise
+
+            # Get OTP from email
             logger.info("ForgeGUI signup stage: waiting for email")
+
             code = await signup_email_code(inbox)
+
+            # 1. Fill OTP
+            logger.info("ForgeGUI signup stage: filling OTP")
+
             await otp_field.fill(code)
+
+            # 2. Detect Verify you are human checkbox
+            logger.info(
+                "ForgeGUI signup stage: detecting Verify you are human checkbox"
+            )
+
+            Verify_you_are_human = page.get_by_role(
+                "checkbox",
+                name="Verify you are human",
+                exact=True
+            )
+
+            await Verify_you_are_human.wait_for(
+                state="visible",
+                timeout=30000
+            )
+
+            # Tick checkbox only if unchecked
+            if not await Verify_you_are_human.is_checked():
+                await Verify_you_are_human.check()
+
+            logger.info(
+                "ForgeGUI signup stage: Verify you are human checked"
+            )
+
+            # 3. Wait 5 seconds
+            logger.info(
+                "ForgeGUI signup stage: waiting 5 seconds"
+            )
+
+            await asyncio.sleep(5)
+
+            # 4. Continue existing submit function
+            logger.info(
+                "ForgeGUI signup stage: submitting OTP"
+            )
+
             await click_otp_submit(page)
-            logger.info("ForgeGUI signup stage: verifying authenticated page")
-            # Keep a private visual record of the page after the OTP action.
-            # It may reveal another required button or an on-page error.
+
+            # Check authenticated page
+            logger.info(
+                "ForgeGUI signup stage: verifying authenticated page"
+            )
+
             await asyncio.sleep(2)
+
             screenshots = []
+
             try:
-                screenshots.append(("after_otp.png", await page.screenshot()))
+                screenshots.append(
+                    ("after_otp.png", await page.screenshot())
+                )
             except Exception as error:
-                log_failure("ForgeGUI after-OTP screenshot", error)
-            created = await forgegui_account_created(page, otp_field)
+                log_failure(
+                    "ForgeGUI after-OTP screenshot",
+                    error
+                )
+
+            # Check account creation result
+            created = await forgegui_account_created(
+                page,
+                otp_field
+            )
+
             if not created:
                 try:
-                    screenshots.append(("after_result_check.png", await page.screenshot()))
+                    screenshots.append(
+                        ("after_result_check.png", await page.screenshot())
+                    )
                 except Exception as error:
-                    log_failure("ForgeGUI result screenshot", error)
-            logger.info("ForgeGUI signup result | success check: %s | path: %s",
-                        created, urlsplit(page.url).path)
+                    log_failure(
+                        "ForgeGUI result screenshot",
+                        error
+                    )
+
+            logger.info(
+                "ForgeGUI signup result | success check: %s | path: %s",
+                created,
+                urlsplit(page.url).path
+            )
+
             return created, screenshots
+
         finally:
             await browser.close()
 
-
+# __ L0700 | /test_tempfastmail కమాండ్ అందిన సమయం నమోదు చేసి Discordకు తొలిసారి స్పందిస్తుంది.
 @bot.tree.command(
     name="test_tempfastmail",
     description="Automatically test ForgeGUI signup with TempFastMail"
@@ -715,6 +918,7 @@ async def test_tempfastmail(interaction: discord.Interaction):
             age_seconds, bot.latency
         )
 
+    # __ L0718 | వ్యక్తిగత సమాధానం అందుబాటులో లేకపోతే స్థితిని ఛానల్‌లో పంపే ప్రయత్నం చేస్తుంది.
     async def show_status(status):
         if acknowledged:
             try:
@@ -728,6 +932,7 @@ async def test_tempfastmail(interaction: discord.Interaction):
         except discord.HTTPException as error:
             log_failure("Signup status delivery", error)
 
+    # __ L0731 | స్క్రీన్‌షాట్లను వ్యక్తిగత సమాధానంగా పంపుతుంది. అది కుదరకపోతే నేరుగా DM చేస్తుంది.
     async def show_screenshots(screenshots):
         if not screenshots:
             return
@@ -751,6 +956,7 @@ async def test_tempfastmail(interaction: discord.Interaction):
         except discord.HTTPException as error:
             log_failure("Private screenshot DM", error)
 
+    # __ L0754 | ఒకే వ్యక్తి పరీక్ష రెండోసారి సమాంతరంగా మొదలుపెట్టకుండా చూస్తుంది. ముగిశాక జాబితా నుంచి తీసేస్తుంది.
     if interaction.user.id in signup_running:
         await show_status("Failed")
         return
@@ -766,16 +972,19 @@ async def test_tempfastmail(interaction: discord.Interaction):
         signup_running.discard(interaction.user.id)
 
 
+# __ L0769 | /createlink రెండో సేవతో HTML మెయిల్ చదవగల ఇన్‌బాక్స్ తెరుస్తుంది.
 @bot.tree.command(name="createlink", description="Create one temporary inbox for HTML and links")
 async def create_link_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempMail.lol")
 
 
+# __ L0774 | /建立信箱 మొదటి సేవతో ఇన్‌బాక్స్ తెరిచి సంప్రదాయ చైనీస్‌లో స్పందిస్తుంది.
 @bot.tree.command(name="\u5efa\u7acb\u4fe1\u7bb1", description="\u5efa\u7acb\u4e00\u500b\u81e8\u6642\u96fb\u5b50\u90f5\u4ef6\u4fe1\u7bb1")
 async def create_chinese_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempFastMail", language="zh-TW")
 
 
+# __ L0779 | /myemails అడిగిన వ్యక్తి ప్రస్తుతం వాడుతున్న ఇన్‌బాక్స్‌లను వ్యక్తిగతంగా చూపిస్తుంది.
 @bot.tree.command(name="myemails", description="See your active inboxes privately")
 async def myemails(interaction: discord.Interaction):
     emails = [i["email"] for i in active_inboxes.values()
@@ -784,6 +993,7 @@ async def myemails(interaction: discord.Interaction):
                            "\n".join(emails) or "No active inboxes.", "myemails.txt", code=True)
 
 
+# __ L0787 | /close ఆ వ్యక్తి ఇన్‌బాక్స్‌ల తనిఖీ ఆపుతుంది. సేవ దగ్గర మెయిళ్లు తొలగించదు.
 @bot.tree.command(name="close", description="Stop monitoring your inboxes")
 async def close_inboxes(interaction: discord.Interaction):
     removed = 0
@@ -796,12 +1006,14 @@ async def close_inboxes(interaction: discord.Interaction):
         f"\u2705 Stopped monitoring {removed} inbox(es).", ephemeral=True)
 
 
+# __ L0799 | /ping బాట్ నుంచి Discordకు కనెక్షన్ ఆలస్యాన్ని మిల్లీసెకన్లలో చూపిస్తుంది.
 @bot.tree.command(name="ping", description="Check bot connection")
 async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(
         f"\U0001f3d3 Gateway latency: {bot.latency * 1000:.0f} ms", ephemeral=True)
 
 
+# __ L0805 | కొత్త మెయిల్‌లో OTP, లింకులు ఉన్నాయో చూసి కార్డు శీర్షిక, రంగు, బటన్లు ఎంచుకుంటుంది.
 async def notify(inbox, message):
     view = EmailView(inbox, message)
     t = view.t
@@ -832,6 +1044,7 @@ async def notify(inbox, message):
                 inbox["provider"], bool(view.text), len(view.links), bool(view.otp))
 
 
+# __ L0835 | ఒక ఇన్‌బాక్స్‌కు కొత్త సందేశాలు తెస్తుంది. Discordకు పంపడం విఫలమైతే మళ్లీ ప్రయత్నించడానికి pendingలో ఉంచుతుంది.
 async def check_single_inbox(key, inbox):
     if inbox.get("closed"):
         return
@@ -860,20 +1073,24 @@ async def check_single_inbox(key, inbox):
         active_inboxes.pop(key, None)
 
 
+# __ L0863 | ప్రతి చక్రంలో ప్రస్తుతం ఉన్న ఇన్‌బాక్స్‌లను తనిఖీ చేస్తుంది. ఒకేసారి గరిష్ఠంగా ఐదు తనిఖీలు నడుస్తాయి.
 @tasks.loop(seconds=CHECK_INTERVAL)
 async def check_inboxes():
     semaphore = asyncio.Semaphore(5)
+    # __ L0866 | ఒక్క తనిఖీ పూర్తయిన తర్వాత తదుపరి దానికి అవకాశం ఇస్తుంది.
     async def limited(key, inbox):
         async with semaphore:
             await check_single_inbox(key, inbox)
     await asyncio.gather(*(limited(key, inbox) for key, inbox in list(active_inboxes.items())))
 
 
+# __ L0872 | మొదటి తనిఖీకి ముందు బాట్ సిద్ధమయ్యే వరకు వేచి ఉంటుంది.
 @check_inboxes.before_loop
 async def before_check():
     await bot.wait_until_ready()
 
 
+# __ L0877 | బాట్ కనెక్ట్ అయినప్పుడు కీ విలువ చూపించకుండా అది అమర్చారో లేదో లాగ్ చేస్తుంది.
 @bot.event
 async def on_ready():
     logger.info("BOT IS READY | %s", bot.user)
@@ -881,6 +1098,7 @@ async def on_ready():
     logger.info("TempMail.lol API key configured: %s", bool(TEMPMAIL_API_KEY))
 
 
+# __ L0884 | ఫైల్ నేరుగా నడిపితే ఇక్కడ బాట్ మొదలవుతుంది. టోకెన్ లేకపోతే కారణం చెప్పి ఆగుతుంది.
 if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("DISCORD_TOKEN missing in Railway Variables")
