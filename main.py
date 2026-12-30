@@ -535,19 +535,9 @@ async def create_inbox(interaction, provider_name, language="en"):
         log_failure("Inbox notification", error)
 
 
-@bot.tree.command(name="create", description="Create one temporary inbox")
-async def create_email(interaction: discord.Interaction):
-    await create_inbox(interaction, "TempFastMail")
-
-
 @bot.tree.command(name="createlink", description="Create one temporary inbox for HTML and links")
 async def create_link_email(interaction: discord.Interaction):
     await create_inbox(interaction, "TempMail.lol")
-
-
-@bot.tree.command(name="\u5efa\u7acb\u4fe1\u7bb1", description="\u5efa\u7acb\u4e00\u500b\u81e8\u6642\u96fb\u5b50\u90f5\u4ef6\u4fe1\u7bb1")
-async def create_chinese_email(interaction: discord.Interaction):
-    await create_inbox(interaction, "TempFastMail", language="zh-TW")
 
 
 @bot.tree.command(name="myemails", description="See your active inboxes privately")
