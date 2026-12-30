@@ -676,7 +676,23 @@ async def run_forgegui_signup():
             await otp_field.fill(code)
             await click_otp_submit(page)
             logger.info("ForgeGUI signup stage: verifying authenticated page")
-            return await forgegui_account_created(page, otp_field)
+            # Keep a private visual record of the page after the OTP action.
+            # It may reveal another required button or an on-page error.
+            await asyncio.sleep(2)
+            screenshots = []
+            try:
+                screenshots.append(("after_otp.png", await page.screenshot()))
+            except Exception as error:
+                log_failure("ForgeGUI after-OTP screenshot", error)
+            created = await forgegui_account_created(page, otp_field)
+            if not created:
+                try:
+                    screenshots.append(("after_result_check.png", await page.screenshot()))
+                except Exception as error:
+                    log_failure("ForgeGUI result screenshot", error)
+            logger.info("ForgeGUI signup result | success check: %s | path: %s",
+                        created, urlsplit(page.url).path)
+            return created, screenshots
         finally:
             await browser.close()
 
@@ -712,13 +728,37 @@ async def test_tempfastmail(interaction: discord.Interaction):
         except discord.HTTPException as error:
             log_failure("Signup status delivery", error)
 
+    async def show_screenshots(screenshots):
+        if not screenshots:
+            return
+        files = [discord.File(io.BytesIO(data), filename=name)
+                 for name, data in screenshots]
+        if acknowledged:
+            try:
+                await interaction.followup.send(
+                    "ForgeGUI page after OTP (private):", files=files,
+                    ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+                )
+                return
+            except discord.HTTPException as error:
+                log_failure("Private screenshot response", error)
+        # An expired slash-command interaction cannot send an ephemeral reply.
+        # DM the command owner; never publish a screenshot in the channel.
+        try:
+            files = [discord.File(io.BytesIO(data), filename=name)
+                     for name, data in screenshots]
+            await interaction.user.send("ForgeGUI page after OTP:", files=files)
+        except discord.HTTPException as error:
+            log_failure("Private screenshot DM", error)
+
     if interaction.user.id in signup_running:
         await show_status("Failed")
         return
     signup_running.add(interaction.user.id)
     try:
-        created = await run_forgegui_signup()
+        created, screenshots = await run_forgegui_signup()
         await show_status("Account created" if created else "Failed")
+        await show_screenshots(screenshots)
     except Exception as error:
         log_failure("ForgeGUI signup test", error)
         await show_status("Failed")
