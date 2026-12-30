@@ -825,10 +825,15 @@ async def run_forgegui_signup():
                 exact=True
             )
 
-            await Verify_you_are_human.wait_for(
-                state="visible",
-                timeout=30000
-            )
+try:
+    await Verify_you_are_human.wait_for(
+        state="visible",
+        timeout=30000
+    )
+except PlaywrightTimeoutError:
+    logger.warning("Human verification checkbox not visible")
+    logger.info("Current page: %s", urlsplit(page.url).path)
+    raise
 
             # Tick checkbox only if unchecked
             if not await Verify_you_are_human.is_checked():
