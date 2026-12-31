@@ -25,6 +25,8 @@ BUTTON_TIMEOUT = None
 REQUEST_TIMEOUT = 25
 TRIAL_SECONDS = 10 * 60
 QUICK_MAILS_ID = int(os.getenv("QUICK_MAILS_ID") or 0)
+TICKET_GUILD_ID = int(os.getenv("TICKET_GUILD_ID") or 1587747988954943595)
+TICKET_PANEL_CHANNEL_ID = int(os.getenv("TICKET_PANEL_CHANNEL_ID") or 1587759599321354281)
 TICKET_STAFF_ROLE_ID = int(os.getenv("TICKET_STAFF_ROLE_ID") or 0)
 DATA_DIR = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data")
 ACCESS_DB = os.path.join(DATA_DIR, "access.sqlite3")
@@ -138,15 +140,13 @@ def save_open_ticket(guild_id, user_id, channel_id):
 
 
 def support_category(guild):
-    return next((c for c in guild.categories if c.name.casefold() == "support"), None)
+    panel = ticket_panel_channel(guild)
+    return panel.category if panel else None
 
 
 def ticket_panel_channel(guild):
-    category = support_category(guild)
-    if category is None:
-        return None
-    return next((c for c in category.text_channels
-                 if c.name.casefold().replace("_", "-") == "open-ticket"), None)
+    channel = guild.get_channel(TICKET_PANEL_CHANNEL_ID)
+    return channel if isinstance(channel, discord.TextChannel) else None
 
 
 class TicketPanelView(discord.ui.View):
@@ -158,7 +158,7 @@ class TicketPanelView(discord.ui.View):
     async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
         guild = interaction.guild
         panel = ticket_panel(interaction.guild_id) if guild else None
-        if (guild is None or guild.id != QUICK_MAILS_ID or panel is None
+        if (guild is None or guild.id != TICKET_GUILD_ID or panel is None
                 or (interaction.channel_id, interaction.message.id) != tuple(panel)
                 or interaction.channel_id != getattr(ticket_panel_channel(guild), "id", None)):
             await interaction.response.send_message(
@@ -214,10 +214,10 @@ class TicketPanelView(discord.ui.View):
 
 
 async def ensure_ticket_panel():
-    guild = bot.get_guild(QUICK_MAILS_ID)
+    guild = bot.get_guild(TICKET_GUILD_ID)
     channel = ticket_panel_channel(guild) if guild else None
     if channel is None:
-        logger.warning("Ticket panel skipped: Support > Open Ticket channel not found")
+        logger.warning("Ticket panel skipped: bot cannot see the configured server/channel")
         return
     panel = ticket_panel(guild.id)
     if panel and panel[0] == channel.id:
@@ -838,7 +838,7 @@ async def close_inboxes(interaction: discord.Interaction):
 @bot.tree.command(name="closeticket", description="Close the current support ticket")
 async def close_ticket(interaction: discord.Interaction):
     channel, guild = interaction.channel, interaction.guild
-    if (guild is None or guild.id != QUICK_MAILS_ID
+    if (guild is None or guild.id != TICKET_GUILD_ID
             or not isinstance(channel, discord.TextChannel)
             or channel.category_id != getattr(support_category(guild), "id", None)
             or not (channel.topic or "").startswith("ticket-owner:")):
