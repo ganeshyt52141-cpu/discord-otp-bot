@@ -24,6 +24,7 @@ CHECK_INTERVAL = 10
 BUTTON_TIMEOUT = None
 REQUEST_TIMEOUT = 25
 TRIAL_SECONDS = 10 * 60
+TRIAL_RESET_SECONDS = 24 * 60 * 60
 QUICK_MAILS_ID = int(os.getenv("QUICK_MAILS_ID") or 0)
 TICKET_GUILD_ID = int(os.getenv("TICKET_GUILD_ID") or 1587747988954943595)
 TICKET_PANEL_CHANNEL_ID = int(os.getenv("TICKET_PANEL_CHANNEL_ID") or 1587759599321354281)
@@ -72,6 +73,9 @@ def access_status(guild_id, user_id, now=None):
         return "granted", row[1]
     if not row or row[0] is None:
         return "new", None
+    if row[0] + TRIAL_RESET_SECONDS <= now:
+        return "new", None
+
     if row[0] + TRIAL_SECONDS > now:
         return "trial", row[0] + TRIAL_SECONDS
     return "locked", None
@@ -82,8 +86,8 @@ def start_trial(guild_id, user_id, now=None):
     with access_db() as db:
         db.execute("""INSERT INTO mail_access (guild_id, user_id, trial_started)
             VALUES (?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET
-            trial_started=COALESCE(mail_access.trial_started, excluded.trial_started)""",
-                   (guild_id, user_id, now))
+            trial_started=CASE WHEN mail_access.trial_started IS NULL OR mail_access.trial_started + ? <= excluded.trial_started THEN excluded.trial_started ELSE mail_access.trial_started END""",
+                   (guild_id, user_id, now, TRIAL_RESET_SECONDS))
 
 
 def grant_access(guild_id, user_id, *, until=None, unlimited=False):
@@ -660,11 +664,11 @@ async def create_inbox(interaction, provider_name, language="en"):
             if not QUICK_MAILS_ID or interaction.guild_id != QUICK_MAILS_ID:
                 await interaction.edit_original_response(content="Use this command in Quick Mails.")
                 return
-            status = "owner" if owner_command(interaction) else access_status(
+            status = access_status(
                 interaction.guild_id, interaction.user.id)[0]
             if status == "locked":
                 await interaction.edit_original_response(
-                    content="Your 10-minute trial has ended. DM the server owner for access.")
+                    content="Your 10-minute trial has ended. Try again 24 hours after your trial started, or DM the server owner for access.")
                 return
             inbox = await PROVIDERS[provider_name].create()
             if status == "new":
@@ -718,18 +722,15 @@ async def access(interaction: discord.Interaction):
     if interaction.guild_id != QUICK_MAILS_ID:
         await interaction.response.send_message("Use this in Quick Mails.", ephemeral=True)
         return
-    if owner_command(interaction):
-        message = "Server owner access is active."
+    status, expires = access_status(interaction.guild_id, interaction.user.id)
+    if status == "new":
+        message = "Your 10-minute trial starts when you create your first inbox."
+    elif status == "unlimited":
+        message = "Manual unlimited access is active."
+    elif status == "locked":
+        message = "Your trial has ended. Your next 10-minute trial is available 24 hours after it started."
     else:
-        status, expires = access_status(interaction.guild_id, interaction.user.id)
-        if status == "new":
-            message = "Your 10-minute trial starts when you create your first inbox."
-        elif status == "unlimited":
-            message = "Manual unlimited access is active."
-        elif status == "locked":
-            message = "Your trial has ended. DM the server owner for access."
-        else:
-            message = f"{status.title()} access: {max(0, int(expires - time.time()))} seconds remaining."
+        message = f"{status.title()} access: {max(0, int(expires - time.time()))} seconds remaining."
     await interaction.response.send_message(message, ephemeral=True)
 
 
