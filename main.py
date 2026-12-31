@@ -28,6 +28,7 @@ QUICK_MAILS_ID = int(os.getenv("QUICK_MAILS_ID") or 0)
 TICKET_GUILD_ID = int(os.getenv("TICKET_GUILD_ID") or 1587747988954943595)
 TICKET_PANEL_CHANNEL_ID = int(os.getenv("TICKET_PANEL_CHANNEL_ID") or 1587759599321354281)
 TICKET_STAFF_ROLE_ID = int(os.getenv("TICKET_STAFF_ROLE_ID") or 0)
+WEBSITE_URL = os.getenv("WEBSITE_URL", "").strip()
 DATA_DIR = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data")
 ACCESS_DB = os.path.join(DATA_DIR, "access.sqlite3")
 
@@ -152,91 +153,42 @@ def ticket_panel_channel(guild):
 class TicketPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
-
-    @discord.ui.button(label="Open Ticket", style=discord.ButtonStyle.primary,
-                       custom_id="quick-mails:open-ticket")
-    async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
-        guild = interaction.guild
-        panel = ticket_panel(interaction.guild_id) if guild else None
-        if (guild is None or guild.id != TICKET_GUILD_ID or panel is None
-                or (interaction.channel_id, interaction.message.id) != tuple(panel)
-                or interaction.channel_id != getattr(ticket_panel_channel(guild), "id", None)):
-            await interaction.response.send_message(
-                "Use the Open Ticket button in Support > Open Ticket.", ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            async with ticket_lock:
-                category = support_category(guild)
-                row = open_ticket_row(guild.id, interaction.user.id)
-                channel = guild.get_channel(row[0]) if row else None
-                if channel is not None and channel.topic != f"ticket-owner:{interaction.user.id}":
-                    channel = None
-                if channel is None and category is not None:
-                    channel = next((c for c in category.text_channels
-                                    if c.topic == f"ticket-owner:{interaction.user.id}"), None)
-                if channel is not None:
-                    save_open_ticket(guild.id, interaction.user.id, channel.id)
-                    await interaction.edit_original_response(
-                        content=f"Your ticket is already open: {channel.mention}")
-                    return
-                if category is None or len(category.channels) >= 50:
-                    await interaction.edit_original_response(
-                        content="Support tickets are unavailable. Please contact an admin.")
-                    return
-                member = interaction.user
-                me = guild.me or await guild.fetch_member(bot.user.id)
-                overwrites = {
-                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                    member: discord.PermissionOverwrite(
-                        view_channel=True, send_messages=True, read_message_history=True),
-                    me: discord.PermissionOverwrite(
-                        view_channel=True, send_messages=True, manage_channels=True,
-                        read_message_history=True),
-                }
-                staff = guild.get_role(TICKET_STAFF_ROLE_ID) if TICKET_STAFF_ROLE_ID else None
-                if staff is not None:
-                    overwrites[staff] = discord.PermissionOverwrite(
-                        view_channel=True, send_messages=True, read_message_history=True)
-                channel = await category.create_text_channel(
-                    f"ticket-{member.id}", topic=f"ticket-owner:{member.id}",
-                    overwrites=overwrites, reason="Private support ticket")
-                save_open_ticket(guild.id, member.id, channel.id)
-                await channel.send(
-                    f"{member.mention} Describe your issue here. Use /closeticket when finished.",
-                    allowed_mentions=discord.AllowedMentions(users=[member]))
-                await interaction.edit_original_response(
-                    content=f"Your private ticket is ready: {channel.mention}")
-        except (discord.HTTPException, sqlite3.Error) as error:
-            log_failure("Open ticket", error)
-            await interaction.edit_original_response(
-                content="Could not open your ticket. Please try again or contact an admin.")
+        self.add_item(discord.ui.Button(
+            label="Open Ticket", style=discord.ButtonStyle.link, url=WEBSITE_URL))
 
 
 async def ensure_ticket_panel():
+    if not WEBSITE_URL.startswith("https://"):
+        logger.warning("Ticket panel unchanged: WEBSITE_URL is not configured")
+        return
     guild = bot.get_guild(TICKET_GUILD_ID)
     channel = ticket_panel_channel(guild) if guild else None
     if channel is None:
         logger.warning("Ticket panel skipped: bot cannot see the configured server/channel")
         return
     panel = ticket_panel(guild.id)
+    message = None
     if panel and panel[0] == channel.id:
         try:
-            await channel.fetch_message(panel[1])
-            return
+            message = await channel.fetch_message(panel[1])
         except discord.NotFound:
             pass
-    # Recover a sent panel if the process restarted before its ID was saved.
-    async for message in channel.history(limit=200):
-        if message.author.id == bot.user.id and any(
-                child.custom_id == "quick-mails:open-ticket"
-                for row in message.components for child in row.children):
-            save_ticket_panel(guild.id, channel.id, message.id)
-            return
-    message = await channel.send(
-        "Need help? Open a private support ticket below.", view=TicketPanelView())
+    if message is None:
+        # Recover the old panel if its ID was not saved before a restart.
+        async for candidate in channel.history(limit=200):
+            if candidate.author.id == bot.user.id and any(
+                    getattr(child, "custom_id", None) == "quick-mails:open-ticket"
+                    or getattr(child, "url", None) == WEBSITE_URL
+                    for row in candidate.components for child in row.children):
+                message = candidate
+                break
+    content = "Open the Quick Mails website to choose your access time and payment amount."
+    if message is None:
+        message = await channel.send(content, view=TicketPanelView())
+    else:
+        await message.edit(content=content, view=TicketPanelView())
     save_ticket_panel(guild.id, channel.id, message.id)
-    logger.info("Ticket panel posted in Support > Open Ticket")
+    logger.info("Ticket panel now links to the Quick Mails website")
 
 
 class MailBot(commands.Bot):
@@ -244,7 +196,6 @@ class MailBot(commands.Bot):
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
         )
-        self.add_view(TicketPanelView())
         await self.tree.sync()
         logger.info("Slash commands synced")
         check_inboxes.start()
