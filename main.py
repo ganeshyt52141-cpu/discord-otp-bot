@@ -25,6 +25,7 @@ BUTTON_TIMEOUT = None
 REQUEST_TIMEOUT = 25
 TRIAL_SECONDS = 10 * 60
 QUICK_MAILS_ID = int(os.getenv("QUICK_MAILS_ID") or 0)
+TICKET_STAFF_ROLE_ID = int(os.getenv("TICKET_STAFF_ROLE_ID") or 0)
 DATA_DIR = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data")
 ACCESS_DB = os.path.join(DATA_DIR, "access.sqlite3")
 
@@ -36,6 +37,7 @@ logger = logging.getLogger("TeamEmails")
 
 active_inboxes = {}
 create_lock = asyncio.Lock()
+ticket_lock = asyncio.Lock()
 
 
 def access_db():
@@ -95,11 +97,154 @@ def owner_command(interaction):
 
 
 
+def ticket_db():
+    db = access_db()
+    db.execute("""CREATE TABLE IF NOT EXISTS ticket_panels (
+        guild_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS open_tickets (
+        guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL, PRIMARY KEY (guild_id, user_id)
+    )""")
+    return db
+
+
+def ticket_panel(guild_id):
+    with ticket_db() as db:
+        return db.execute("SELECT channel_id, message_id FROM ticket_panels WHERE guild_id=?",
+                          (guild_id,)).fetchone()
+
+
+def save_ticket_panel(guild_id, channel_id, message_id):
+    with ticket_db() as db:
+        db.execute("""INSERT INTO ticket_panels VALUES (?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+            channel_id=excluded.channel_id, message_id=excluded.message_id""",
+                   (guild_id, channel_id, message_id))
+
+
+def open_ticket_row(guild_id, user_id):
+    with ticket_db() as db:
+        return db.execute("SELECT channel_id FROM open_tickets WHERE guild_id=? AND user_id=?",
+                          (guild_id, user_id)).fetchone()
+
+
+def save_open_ticket(guild_id, user_id, channel_id):
+    with ticket_db() as db:
+        db.execute("""INSERT INTO open_tickets VALUES (?, ?, ?)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET channel_id=excluded.channel_id""",
+                   (guild_id, user_id, channel_id))
+
+
+def support_category(guild):
+    return next((c for c in guild.categories if c.name.casefold() == "support"), None)
+
+
+def ticket_panel_channel(guild):
+    category = support_category(guild)
+    if category is None:
+        return None
+    return next((c for c in category.text_channels
+                 if c.name.casefold().replace("_", "-") == "open-ticket"), None)
+
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Open Ticket", style=discord.ButtonStyle.primary,
+                       custom_id="quick-mails:open-ticket")
+    async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        panel = ticket_panel(interaction.guild_id) if guild else None
+        if (guild is None or guild.id != QUICK_MAILS_ID or panel is None
+                or (interaction.channel_id, interaction.message.id) != tuple(panel)
+                or interaction.channel_id != getattr(ticket_panel_channel(guild), "id", None)):
+            await interaction.response.send_message(
+                "Use the Open Ticket button in Support > Open Ticket.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            async with ticket_lock:
+                category = support_category(guild)
+                row = open_ticket_row(guild.id, interaction.user.id)
+                channel = guild.get_channel(row[0]) if row else None
+                if channel is not None and channel.topic != f"ticket-owner:{interaction.user.id}":
+                    channel = None
+                if channel is None and category is not None:
+                    channel = next((c for c in category.text_channels
+                                    if c.topic == f"ticket-owner:{interaction.user.id}"), None)
+                if channel is not None:
+                    save_open_ticket(guild.id, interaction.user.id, channel.id)
+                    await interaction.edit_original_response(
+                        content=f"Your ticket is already open: {channel.mention}")
+                    return
+                if category is None or len(category.channels) >= 50:
+                    await interaction.edit_original_response(
+                        content="Support tickets are unavailable. Please contact an admin.")
+                    return
+                member = interaction.user
+                me = guild.me or await guild.fetch_member(bot.user.id)
+                overwrites = {
+                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    member: discord.PermissionOverwrite(
+                        view_channel=True, send_messages=True, read_message_history=True),
+                    me: discord.PermissionOverwrite(
+                        view_channel=True, send_messages=True, manage_channels=True,
+                        read_message_history=True),
+                }
+                staff = guild.get_role(TICKET_STAFF_ROLE_ID) if TICKET_STAFF_ROLE_ID else None
+                if staff is not None:
+                    overwrites[staff] = discord.PermissionOverwrite(
+                        view_channel=True, send_messages=True, read_message_history=True)
+                channel = await category.create_text_channel(
+                    f"ticket-{member.id}", topic=f"ticket-owner:{member.id}",
+                    overwrites=overwrites, reason="Private support ticket")
+                save_open_ticket(guild.id, member.id, channel.id)
+                await channel.send(
+                    f"{member.mention} Describe your issue here. Use /closeticket when finished.",
+                    allowed_mentions=discord.AllowedMentions(users=[member]))
+                await interaction.edit_original_response(
+                    content=f"Your private ticket is ready: {channel.mention}")
+        except (discord.HTTPException, sqlite3.Error) as error:
+            log_failure("Open ticket", error)
+            await interaction.edit_original_response(
+                content="Could not open your ticket. Please try again or contact an admin.")
+
+
+async def ensure_ticket_panel():
+    guild = bot.get_guild(QUICK_MAILS_ID)
+    channel = ticket_panel_channel(guild) if guild else None
+    if channel is None:
+        logger.warning("Ticket panel skipped: Support > Open Ticket channel not found")
+        return
+    panel = ticket_panel(guild.id)
+    if panel and panel[0] == channel.id:
+        try:
+            await channel.fetch_message(panel[1])
+            return
+        except discord.NotFound:
+            pass
+    # Recover a sent panel if the process restarted before its ID was saved.
+    async for message in channel.history(limit=200):
+        if message.author.id == bot.user.id and any(
+                child.custom_id == "quick-mails:open-ticket"
+                for row in message.components for child in row.children):
+            save_ticket_panel(guild.id, channel.id, message.id)
+            return
+    message = await channel.send(
+        "Need help? Open a private support ticket below.", view=TicketPanelView())
+    save_ticket_panel(guild.id, channel.id, message.id)
+    logger.info("Ticket panel posted in Support > Open Ticket")
+
+
 class MailBot(commands.Bot):
     async def setup_hook(self):
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
         )
+        self.add_view(TicketPanelView())
         await self.tree.sync()
         logger.info("Slash commands synced")
         check_inboxes.start()
@@ -690,6 +835,48 @@ async def close_inboxes(interaction: discord.Interaction):
         f"\u2705 Stopped monitoring {removed} inbox(es).", ephemeral=True)
 
 
+@bot.tree.command(name="closeticket", description="Close the current support ticket")
+async def close_ticket(interaction: discord.Interaction):
+    channel, guild = interaction.channel, interaction.guild
+    if (guild is None or guild.id != QUICK_MAILS_ID
+            or not isinstance(channel, discord.TextChannel)
+            or channel.category_id != getattr(support_category(guild), "id", None)
+            or not (channel.topic or "").startswith("ticket-owner:")):
+        await interaction.response.send_message(
+            "Use this command inside an open support ticket.", ephemeral=True)
+        return
+    try:
+        owner_id = int(channel.topic.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await interaction.response.send_message("Invalid ticket.", ephemeral=True)
+        return
+    staff = guild.get_role(TICKET_STAFF_ROLE_ID) if TICKET_STAFF_ROLE_ID else None
+    is_staff = (interaction.user.id == guild.owner_id
+                or interaction.user.guild_permissions.administrator
+                or (staff is not None and staff in interaction.user.roles))
+    if interaction.user.id != owner_id and not is_staff:
+        await interaction.response.send_message(
+            "Only the ticket owner or support staff can close this.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        member = guild.get_member(owner_id) or await guild.fetch_member(owner_id)
+        await channel.set_permissions(
+            member, view_channel=False, send_messages=False,
+            reason=f"Ticket closed by {interaction.user.id}")
+        with ticket_db() as db:
+            db.execute("DELETE FROM open_tickets WHERE guild_id=? AND user_id=? AND channel_id=?",
+                       (guild.id, owner_id, channel.id))
+        await channel.edit(name=f"closed-{owner_id}",
+                           topic=f"ticket-closed-owner:{owner_id}",
+                           reason=f"Ticket closed by {interaction.user.id}")
+        await interaction.edit_original_response(content="Ticket closed and archived.")
+    except (discord.HTTPException, sqlite3.Error) as error:
+        log_failure("Close ticket", error)
+        await interaction.edit_original_response(
+            content="Could not finish closing the ticket. Please contact an admin.")
+
+
 @bot.tree.command(name="ping", description="Check bot connection")
 async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(
@@ -773,6 +960,10 @@ async def on_ready():
     logger.info("BOT IS READY | %s", bot.user)
     logger.info("TempFastMail enabled")
     logger.info("TempMail.lol API key configured: %s", bool(TEMPMAIL_API_KEY))
+    try:
+        await ensure_ticket_panel()
+    except (discord.HTTPException, sqlite3.Error) as error:
+        log_failure("Ticket panel setup", error)
 
 
 if __name__ == "__main__":
